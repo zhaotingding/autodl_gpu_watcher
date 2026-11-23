@@ -49,6 +49,7 @@ async function prepareProfile(profile) {
   await fs.writeFile(path.join(profile, '.ui', 'servers.yaml'),
     '- id: installer-fixture\n  name: 安装验收服务器\n  ssh_alias: example-fixture\n  pinned: true\n')
   await fs.writeFile(path.join(profile, '.ui', 'training_rules.yaml'), '{}\n')
+  await fs.writeFile(path.join(profile, '.ui', 'ai.yaml'), 'model: fixture-model\nbase_url: https://fixture.invalid/v1\nauto_generate: false\n')
   const { DatabaseSync } = require('node:sqlite')
   const database = new DatabaseSync(path.join(profile, '.ui', 'ai_usage.sqlite3'))
   database.exec('CREATE TABLE calls (time REAL NOT NULL, record TEXT NOT NULL)')
@@ -57,6 +58,31 @@ async function prepareProfile(profile) {
     usd: .01, cny: .07, cost_note: '安装保留验收样例' }
   database.prepare('INSERT INTO calls VALUES (?, ?)').run(record.time, JSON.stringify(record))
   database.close()
+}
+
+async function prepareUpgradeProfile(profile) {
+  await prepareProfile(profile)
+  // 地址和凭据归属仅用于这个临时用户资料；打开、升级和读历史都应保持业务未启动。
+  const baseURL = 'https://' + path.basename(profile).toLowerCase() + '.invalid/v1'
+  const config = await fs.readFile(path.join(profile, 'config.yaml'), 'utf8')
+  await fs.writeFile(path.join(profile, 'config.local.yaml'), config.replaceAll('https://private.autodl.com', 'https://platform.fixture.invalid'))
+  const preferencePath = path.join(profile, '.ui/preferences.yaml')
+  const prefs = await fs.readFile(preferencePath, 'utf8')
+  await fs.writeFile(preferencePath, prefs.replace('live: false', 'live: true').replace('convert_no_gpu: false', 'convert_no_gpu: true'))
+  await fs.writeFile(path.join(profile, '.ui/ai.yaml'), 'model: fixture-model\nbase_url: ' + baseURL + '\nauto_generate: true\n')
+  const rule = {name: '上次已验证的训练轮次', rules: [{format:'json',phase:'train',fields:{epoch:'epoch'},
+    metrics:{loss:'loss'},example:'{"epoch":2,"loss":0.1}'}]}
+  const ruleId = '[' + ['installer-fixture', 'example-fixture', '', 'python3', 'train.py,trainer.py,train_*.py', 'boot:42:100']
+    .map(value => JSON.stringify(value)).join(', ') + ']'
+  await fs.writeFile(path.join(profile, '.ui/training_rules.yaml'), JSON.stringify({[ruleId]:{profile:rule, request_state:'completed'}}))
+  const markers = ['runtime/browser_profile/Default/Preferences', 'runtime/native_login_profile/Default/Preferences',
+    'runtime/logs/watcher.log', 'runtime/state.json']
+  for (const name of markers) {
+    await fs.mkdir(path.dirname(path.join(profile, name)), {recursive:true})
+    await fs.writeFile(path.join(profile, name), name.endsWith('.log') ? '原监控历史记录\n' : '{"fixture":"retained"}\n')
+  }
+  return { baseURL, ruleId, files: ['config.local.yaml', '.ui/preferences.yaml', '.ui/servers.yaml', '.ui/training_rules.yaml',
+    '.ui/ai.yaml', '.ui/ai_usage.sqlite3', ...markers] }
 }
 
 async function openInstalled(executable, profile, extra = []) {
@@ -134,4 +160,4 @@ async function openInstalled(executable, profile, extra = []) {
   }
 }
 
-module.exports = { root, stage, pause, wait, ensureWebSocket, checkedTestPath, hash, prepareProfile, openInstalled }
+module.exports = { root, stage, pause, wait, ensureWebSocket, checkedTestPath, hash, prepareProfile, prepareUpgradeProfile, openInstalled }

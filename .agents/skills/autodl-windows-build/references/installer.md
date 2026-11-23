@@ -19,3 +19,5 @@
 2026-11-16补验确认，本次Codex工具进程与Explorer派生进程的HKCU产品登记可见性不同。工具侧的安装记录仅证明该执行上下文的状态。整个安装验收驱动及其查询、缺失登记模拟、卸载均须在同一普通主机上下文执行；仅用`-ExplorerLaunch`启动安装器会混用两边的登记。具体隔离机制未确认。
 
 普通主机驱动已实际完成`-RepairRegistrationCase -ExplorerLaunch`，登记全程缺失时原位修复并重新登记、迁移和卸载保留通过。正式1.2.0随后从Explorer完成指定installed/目录的修复安装，主机登记、开始菜单及原配置哈希核对通过。证据在本轮本机`installer/dist/repair-host-regression.log`和`installer/dist/install-formal-host.log`。账号与业务启动另验。
+
+2026-11-23，普通主机上的 `tests/verify_release_update.ps1` 使用独立测试身份和临时密钥实际完成签名回环更新。点击前只有清单流量，断网、坏签名与损坏 EXE 均保留旧应用。有效包从对应版本标签地址下载，新窗口继续使用自选资料根，旧设置与账本可读。正式 Windows 签名与真实公开 Release 仍需发布者验收。

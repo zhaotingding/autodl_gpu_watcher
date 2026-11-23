@@ -4,6 +4,8 @@
 
 ## 设置和资料根
 
+2026-11-23，Electron 设置草稿按表单和目标服务器／接口区分，只保留在当前窗口。费率、模型及替换密钥各走自己的保存动作。升级验收使用 `tests/verify_release_update.ps1` 在同一 Windows 用户下读回自选资料根中的个人配置、训练规则、SQLite 旧记录和合成登录资料，并替换、读回、删除本次专用测试域名的 Windows 凭据。
+
 先确定实际入口：源码使用现行`paths.py`；wheel使用用户可写资料目录；安装版由`desktop/main.cjs`和`installer/installed-profile.cjs`选择资料并传给后台。安装版`autodl-backend.exe`缺少主程序传入的资料根时停止，不能默认为程序目录。安装、注册、迁移与卸载流程读[安装参考](../../autodl-windows-build/references/installer.md)，下面源码／旧版本证据不替代安装版验收。
 
 - 应用设置使用`.ui/*.yaml`；yaml_settings仅兼容读取旧JSON，新保存写YAML、同名YAML优先，损坏YAML不回退旧内容。多行提示词保持原文，规则身份字符串不变，API密钥仍由Windows凭据管理器保存。

@@ -57,9 +57,16 @@ async function run() {
     assert.equal(host.rows[0].util_pct, 67)
     assert.equal(host.rows[0].memory_pct, 25)
     const requestCount = requests.length
+    const readTime = await application.evaluate("(async()=>{const t=performance.now();await window.watcher.invoke('snapshot',{view:'platform',filters:{entry:'autodl-999-1',gpu_index:0}});return performance.now()-t})()")
     const countRows = () => application.evaluate("document.querySelectorAll('.gpu-link').length")
     await support.wait(async () => await countRows() === 2, '两台服务器的 GPU 0 未显示')
-    await application.evaluate("document.querySelector('#filter-host').value='autodl-999-1';document.querySelector('#filter-host').dispatchEvent(new Event('change',{bubbles:true}))")
+    const paintTime = await application.evaluate(`(async()=>{
+      const filter=document.querySelector('#filter-host'), start=performance.now()
+      filter.value='autodl-999-1'; filter.dispatchEvent(new Event('change',{bubbles:true}))
+      while (document.querySelectorAll('.gpu-link').length!==1 && performance.now()-start<5000) await new Promise(requestAnimationFrame)
+      await new Promise(requestAnimationFrame)
+      return performance.now()-start
+    })()`)
     await support.wait(async () => await countRows() === 1, '主机筛选未生效')
     await application.evaluate("document.querySelector('#filter-gpu').value='0';document.querySelector('#filter-gpu').dispatchEvent(new Event('change',{bubbles:true}))")
     await support.wait(() => application.evaluate("!state.refreshing && document.querySelector('#filter-gpu').value==='0'"), 'GPU 0 筛选未保留')
@@ -72,6 +79,7 @@ async function run() {
     await support.wait(() => application.evaluate("document.querySelector('#filter-host')?.value==='autodl-999-1' && document.querySelector('#filter-gpu')?.value==='0'"), '返回后筛选丢失')
     assert.equal(await countRows(), 1)
     assert.equal(requests.length, requestCount, '查看详情或日志触发了额外业务采集')
+    console.log(`两主机同编号GPU定位与返回通过。页面快照IPC ${readTime.toFixed(1)} ms，筛选到下一绘制帧 ${paintTime.toFixed(1)} ms。`)
     assert.equal(result.servers[0].status.active, false)
     assert.ok(requests.some(value => value.startsWith('GET /telemetry')))
     await application.close()

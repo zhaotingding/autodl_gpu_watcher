@@ -26,9 +26,9 @@ async function run() {
   await fsp.access(path.join(feed, asset))
   await fsp.mkdir(support.stage, { recursive: true })
   const profile = await fsp.mkdtemp(path.join(support.stage, 'update-profile-'))
-  await support.prepareProfile(profile)
-  const preserved = ['training_rules.yaml', 'ai_usage.sqlite3', 'servers.yaml']
-  const before = await Promise.all(preserved.map(name => support.hash(path.join(profile, '.ui', name))))
+  const fixture = await support.prepareUpgradeProfile(profile)
+  const hashes = () => Promise.all(fixture.files.map(name => support.hash(path.join(profile, name))))
+  const before = await hashes()
   const requests = []
   let fault = 'offline'
   const server = http.createServer(async (request, response) => {
@@ -67,9 +67,17 @@ async function run() {
     server.listen(Number(new URL(address).port), '127.0.0.1', resolve)
   })
   let application
+  let credentialWritten = false
   try {
     application = await support.openInstalled(executable, profile, ['--updated'])
     const initial = await application.evaluate("window.watcher.invoke('snapshot')")
+    assert.equal(initial.preferences.live, true)
+    assert.equal(initial.worker.running, false)
+    assert.equal(initial.ai.settings.auto_generate, true)
+    assert.equal(initial.ai.has_key, false)
+    const target = JSON.stringify(fixture.baseURL)
+    await application.evaluate("window.watcher.invoke('ai.save_key',{base_url:" + target + ",key:'synthetic-install-test'})")
+    credentialWritten = true
     assert.notEqual(initial.app.version, version)
     await support.wait(() => application.evaluate("window.watcher.invoke('desktop.update.status').then(s=>s.phase==='error')"), '断网未报告更新错误', 45000)
     assert.equal((await application.evaluate("window.watcher.invoke('snapshot')")).app.version, initial.app.version)
@@ -121,18 +129,39 @@ async function run() {
     assert.equal(path.normalize(afterState.app.root), path.normalize(profile))
     assert.equal(afterState.preferences.user, 'installer-fixture')
     assert.equal(afterState.servers[0].name, '安装验收服务器')
+    assert.equal(afterState.worker.running, false)
+    assert.ok(afterState.servers.every(server => !server.status.active && server.status.attempts === 0))
+    assert.equal(afterState.preferences.live, true)
+    assert.equal(afterState.preferences.convert_no_gpu, true)
+    assert.equal(afterState.ai.settings.auto_generate, true)
+    assert.equal(afterState.ai.has_key, true)
+    assert.equal(afterState.ai.settings.base_url, fixture.baseURL)
+    const savedRules = JSON.parse(await fsp.readFile(path.join(afterState.app.root, '.ui/training_rules.yaml'), 'utf8'))
+    assert.equal(savedRules[fixture.ruleId].profile.name, '上次已验证的训练轮次')
     const ledger = await application.evaluate("window.watcher.invoke('ai.usage')")
     assert.ok(ledger.summary.includes('fixture-model'))
+    await application.evaluate("window.watcher.invoke('ai.delete_key',{base_url:" + target + "})")
+    assert.equal((await application.evaluate("window.watcher.invoke('ai.settings')")).has_key, false)
+    credentialWritten = false
     await application.close()
-    const after = await Promise.all(preserved.map(name => support.hash(path.join(profile, '.ui', name))))
+    const after = await hashes()
     assert.deepEqual(after, before)
     console.log('真实双版本更新通过 ' + initial.app.version + ' → ' + version + '，先提示后下载、自动安装重开、资料与账本读回。')
     console.log('更新源请求 ' + requests.join(', '))
-    console.log('隔离资料 ' + profile)
+    console.log('已读回自选资料根、旧开关、历史账本和同用户凭据，核对 ' + fixture.files.length + ' 项文件：' + profile)
   } finally {
-    application?.socket.close()
-    server.closeAllConnections()
-    await new Promise(resolve => server.close(resolve))
+    try {
+      if (application?.child.exitCode === null && application.socket.readyState === WebSocket.OPEN) await application.close()
+    } finally {
+      application?.socket.close()
+      server.closeAllConnections()
+      await new Promise(resolve => server.close(resolve))
+      if (credentialWritten) {
+        // 测试窗口异常退出时也只移除本次创建的随机测试地址的凭据。
+        execFileSync(path.join(process.env.SystemRoot, 'System32/cmdkey.exe'),
+          ['/delete:autodl-watcher/llm/' + fixture.baseURL], {windowsHide:true, stdio:'ignore'})
+      }
+    }
   }
 }
 run().catch(error => { console.error(error); process.exitCode = 1 })

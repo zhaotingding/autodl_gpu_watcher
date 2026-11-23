@@ -376,7 +376,8 @@ if (!app.requestSingleInstanceLock()) {
       ? require('electron-updater').autoUpdater : null
     if (updater) {
       const { configureFeed } = require(path.join(installerRoot, 'signed-feed.cjs'))
-      configureFeed(updater, require('electron-updater/out/providers/Provider'),
+      configureFeed(updater, { ...require('electron-updater/out/providers/Provider'),
+        CancellationToken: require('builder-util-runtime').CancellationToken },
         () => require('node:fs').readFileSync(path.join(projectRoot, 'update-public.pem'), 'utf8'),
         metadata.autodlLocalUpdateTest ? metadata.autodlTestFeed : undefined)
     }

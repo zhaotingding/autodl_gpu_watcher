@@ -37,6 +37,11 @@ async function download(url) {
 
 if (values['verify-published'] !== undefined) {
   if (test || values['verify-published'] !== tag) throw new Error('Release 标签必须与源码一致：' + tag)
+  const redirect = await fetch(new URL('latest', feed.releaseRoot), { method: 'HEAD', redirect: 'manual' })
+  if (redirect.status < 300 || redirect.status >= 400 ||
+      new URL(redirect.headers.get('location') || '.', feed.releaseRoot).href !== new URL('tag/' + tag, feed.releaseRoot).href) {
+    throw new Error('GitHub 最新稳定 Release 的实际标签与源码不一致：' + tag)
+  }
   const latest = new URL('latest/download/', feed.releaseRoot)
   const manifest = Buffer.from(await (await download(new URL('latest.yml', latest))).arrayBuffer())
   const signature = await (await download(new URL('latest.yml.sig', latest))).text()
@@ -61,7 +66,7 @@ if (values['verify-published'] !== undefined) {
   if (!test) {
     const config = appRequire('js-yaml').load(fs.readFileSync(path.join(output, 'win-unpacked/resources/app-update.yml'), 'utf8'))
     const publishers = [].concat(config.publisherName || [])
-    if (!publishers.length || config.provider !== 'github' || config.owner !== 'zhaotingding' || config.repo !== 'autodl_gpu_watcher') {
+    if (!publishers.length || Object.entries(feed.github).some(([name, value]) => config[name] !== value)) {
       throw new Error('正式包须绑定本项目 Release 和 Windows 发布者。')
     }
     const { verifySignature } = appRequire('electron-updater/out/windowsExecutableCodeSignatureVerifier')

@@ -1,6 +1,7 @@
 const { createPublicKey, verify } = require('node:crypto')
 
-const releaseRoot = 'https://github.com/zhaotingding/autodl_gpu_watcher/releases/'
+const github = { provider: 'github', owner: 'zhaotingding', repo: 'autodl_gpu_watcher' }
+const releaseRoot = `https://github.com/${github.owner}/${github.repo}/releases/`
 const stableVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
 function publicKey(pem) {
@@ -39,7 +40,7 @@ function assetURL(root, version, file) {
 }
 
 // NSIS 的下载、摘要校验、Windows 发布者校验及重开仍由同一个更新器负责。
-function configureFeed(updater, { Provider, parseUpdateInfo }, readPem, testFeed) {
+function configureFeed(updater, { Provider, parseUpdateInfo, CancellationToken }, readPem, testFeed) {
   const root = testFeed ? new URL(testFeed) : new URL(releaseRoot)
   if (testFeed && (root.protocol !== 'http:' || root.hostname !== '127.0.0.1' || !root.port ||
       root.username || root.password || root.search || root.hash || !root.pathname.endsWith('/'))) throw manifestError()
@@ -49,10 +50,11 @@ function configureFeed(updater, { Provider, parseUpdateInfo }, readPem, testFeed
     }
     async getLatestVersion() {
       const headers = { 'Cache-Control': 'no-cache' }
+      const cancellationToken = new CancellationToken()
       const [raw, signature] = await Promise.all(['latest.yml', 'latest.yml.sig'].map(name =>
-        this.httpRequest(new URL('latest/download/' + name, root), headers)))
-      if (!raw || !signature) throw manifestError()
-      verifySignature(raw, signature, publicKey(readPem()))
+        this.executor.downloadToBuffer(new URL('latest/download/' + name, root), { headers, cancellationToken })))
+      // 包括换行与编码在内的原始字节先验签，再解析同一份缓冲区。
+      verifySignature(raw, signature.toString('utf8'), publicKey(readPem()))
       return parseManifest(raw, parseUpdateInfo, Boolean(testFeed))
     }
     resolveFiles(info) {
@@ -63,4 +65,4 @@ function configureFeed(updater, { Provider, parseUpdateInfo }, readPem, testFeed
   updater.setFeedURL({ provider: 'custom', updateProvider: AutoDLProvider })
 }
 
-module.exports = { releaseRoot, stableVersion, publicKey, verifySignature, parseManifest, assetURL, configureFeed }
+module.exports = { github, releaseRoot, stableVersion, publicKey, verifySignature, parseManifest, assetURL, configureFeed }

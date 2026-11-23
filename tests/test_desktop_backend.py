@@ -135,6 +135,40 @@ class DesktopBackendTest(unittest.TestCase):
                 collector.post_api_json("/api/v2/instance/power_off", {"instance_uuid": "appeared-later"})
             post.assert_not_called()
 
+    def test_reopening_armed_profile_only_runs_auto_rule_after_user_starts_ssh(self):
+        from test_training import snapshot as ssh_sample
+        from test_training_ai import CONFIG, RESULT, SOURCE
+        from training_helpers import wait_training
+        self.backend.save_server({"id": "ssh", "name": "恢复的服务器", "ssh_alias": "fixture"})
+        self.backend.save_preferences({"live": True, "convert_no_gpu": True})
+        write_settings(self.backend.ai.path, {**CONFIG, "auto_generate": True})
+        self.backend.close()
+        self.backend = DesktopBackend(self.root, start_scheduler=False)
+        training = self.backend.training
+        connection = training.states["ssh"]["connection"]
+        with patch.object(connection, "collect", return_value=ssh_sample(SOURCE)) as ssh, \
+             patch.object(self.backend.ai, "analyzer", return_value={"profile": RESULT}) as ai, \
+             patch.object(self.backend, "_launch") as platform:
+            training.tick()
+            self.backend.snapshot(view="server", server_id="ssh")
+            self.assertTrue(self.backend.preferences["live"] and self.backend.ai.config["auto_generate"])
+            ssh.assert_not_called()
+            ai.assert_not_called()
+            self.backend.dispatch("training.start", {"server_id": "ssh", "interval": 120})
+            training.tick()
+            wait_training(training)
+            training.tick()
+            deadline = time.monotonic() + 3
+            while self.backend.ai.busy and time.monotonic() < deadline:
+                time.sleep(.01)
+            training.tick()
+            wait_training(training)
+            self.assertEqual(training.snapshot("ssh")["cards"][0]["progress"]["epoch"], 2)
+            self.backend.snapshot(view="server", server_id="ssh")
+            ssh.assert_called_once()
+            ai.assert_called_once()
+            platform.assert_not_called()
+
     def test_ico_import_keeps_authored_frames_and_reset_preserves_original_file(self):
         import autodl_watcher
         original = Path(autodl_watcher.__file__).with_name("default.ico")

@@ -35,7 +35,7 @@ if (!preview) {
   publicPem = feed.publicKey(fs.readFileSync(file, 'utf8')).export({ format: 'pem', type: 'spki' })
 }
 
-let publish = { provider: 'github', owner: 'zhaotingding', repo: 'autodl_gpu_watcher' }
+let publish = feed.github
 if (test) {
   const feed = new URL(options['test-feed'])
   if (feed.protocol !== 'http:' || feed.hostname !== '127.0.0.1' || !feed.port ||
