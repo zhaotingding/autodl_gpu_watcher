@@ -31,7 +31,8 @@ from .network_activity import NETWORK_PREFIX, set_observer
 from .network_monitor import NetworkMonitor
 from .paths import application_root, default_config_path, prepare_application
 from .session import GPU_PREFIX, HOSTS_PREFIX, REPORT_PREFIX, SESSION_PREFIX
-from .training_ai import DEFAULT_LOG_CHARS, DEFAULT_PROMPT, excerpt, save_settings as save_ai_settings
+from .training_ai import (DEFAULT_LOG_CHARS, DEFAULT_OUTPUT_TOKENS, DEFAULT_PROMPT, excerpt,
+                          load_settings as load_ai_settings, save_settings as save_ai_settings)
 from .training_config import TrainingServer, load_servers, save_servers
 from .training_service import TrainingService
 from .yaml_settings import read_settings, settings_source, write_settings
@@ -213,6 +214,7 @@ class DesktopBackend:
         values = dict(self.ai.config)
         values.setdefault("prompt", DEFAULT_PROMPT)
         values.setdefault("max_log_chars", DEFAULT_LOG_CHARS)
+        values.setdefault("max_output_tokens", DEFAULT_OUTPUT_TOKENS)
         if refresh or self._credential_status is None or self._credential_status[0] != values["base_url"]:
             try:
                 has_key, error = bool(ai_credentials.read(values["base_url"])), ""
@@ -335,17 +337,21 @@ class DesktopBackend:
             names = TrainingServer.__dataclass_fields__
             fields = {key: item for key, item in value.items() if key in names}
             fields.setdefault("id", uuid.uuid4().hex)
-            previous = next((server for server in self.servers if server.id == fields["id"]), None)
+            latest = load_servers(self.server_path)
+            previous = next((server for server in latest if server.id == fields["id"]), None)
             server = replace(previous, **fields).validate() if previous else TrainingServer(**fields).validate()
-            servers = [server if old.id == server.id else old for old in self.servers]
+            servers = [server if old.id == server.id else old for old in latest]
             if previous is None:
                 servers.append(server)
             if len({item.entry for item in servers if item.entry}) != sum(bool(item.entry) for item in servers):
                 raise ValueError("AutoDL绑定入口重复")
             save_servers(self.server_path, servers)
+            known = {item.id: item for item in self.servers}
             self.servers = servers
-            if previous is None or replace(server, pinned=previous.pinned) != previous:
-                self.training.register(server)
+            for item in servers:
+                old = known.get(item.id)
+                if old is None or replace(item, pinned=old.pinned) != old:
+                    self.training.register(item)
             return asdict(server)
 
     def _monitor_command(self, params):
@@ -517,9 +523,21 @@ class DesktopBackend:
             return self._ai_settings(refresh=True)
         if method == "ai.save":
             with self._lock:
-                save_ai_settings(self.ai.path, params.get("settings", params.get("config", {})), params.get("key", ""))
+                values = params.get("settings", params.get("config", {}))
+                if "pricing" in values and "model" not in values:
+                    current = load_ai_settings(self.ai.path)
+                    for field in ("base_url", "model"):
+                        if values["pricing"].get(field) != current.get(field):
+                            raise ValueError("计价对应的接口或模型已更改，请重新打开计价设置")
+                save_ai_settings(self.ai.path, values, params.get("key", ""))
                 self.ai.reload()
             return self._ai_settings(refresh=True)
+        if method == "ai.save_key":
+            with self._lock:
+                if params["base_url"] != load_ai_settings(self.ai.path)["base_url"]:
+                    raise ValueError("已保存的接口地址有变化，请重新核对密钥归属")
+                ai_credentials.save(params["base_url"], params["key"])
+                return self._ai_settings(refresh=True)
         if method == "ai.delete_key":
             ai_credentials.delete(params.get("base_url", self.ai.config["base_url"]))
             return self._ai_settings(refresh=True)
@@ -528,9 +546,13 @@ class DesktopBackend:
                 raise ValueError("请先确认发送所选训练日志及可能产生的费用")
             with self._lock:
                 server_id, card = self._card(params)
+                config = {"max_output_tokens": DEFAULT_OUTPUT_TOKENS, **self.ai.config}
+                if (params.get("log_identity") != card.get("log_identity") or
+                        params.get("confirmed_settings") != {k: config[k] for k in ("base_url", "model", "protocol", "service_tier", "max_output_tokens")}):
+                    raise ValueError("日志来源或模型设置已改变，请重新预览并确认")
                 identity = self.ai.generate(self.training.server(server_id), card, str(params.get("source", "")))
                 self.training.reparse(server_id)
-            return {"identity": identity, "message": "规则生成已开始"}
+            return {"identity": identity, "message": "已处理规则请求，相同输入复用已有规则。"}
         if method == "ai.usage":
             return {"summary": self.ai.usage.summary()}
         if method == "telemetry.delete_password":

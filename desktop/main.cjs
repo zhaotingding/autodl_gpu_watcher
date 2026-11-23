@@ -25,7 +25,7 @@ const python = pythonIndex >= 0 ? process.argv[pythonIndex + 1] : process.env.AU
 const methods = new Set([
   'snapshot', 'preferences.save', 'servers.save', 'servers.pin', 'monitor.start', 'monitor.stop', 'monitor.refresh',
   'login.start', 'login.finish', 'training.start', 'training.stop', 'training.log', 'network.snapshot',
-  'ai.settings', 'ai.save', 'ai.delete_key', 'ai.generate', 'ai.usage', 'telemetry.delete_password',
+  'ai.settings', 'ai.save', 'ai.save_key', 'ai.delete_key', 'ai.generate', 'ai.usage', 'telemetry.delete_password',
   'icon.settings', 'icon.import', 'icon.reset', 'icon.shortcut', 'shutdown',
 ])
 const resources = new Set(['index.html', 'renderer.js', 'styles.css'])

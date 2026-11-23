@@ -58,6 +58,7 @@ async function run() {
     argumentsList = ['--env', process.env.CONDA_DEFAULT_ENV || 'auto-gpu', ...debugArguments]
   }
   await fs.mkdir(path.join(isolated, '.ui'))
+  await fs.writeFile(path.join(isolated, '.ui/ai.yaml'), 'base_url: https://fixture.invalid/v1\nmodel: fixture-model\nauto_generate: false\n')
   await fs.writeFile(path.join(isolated, '.ui', 'preferences.yaml'),
     'ui:\n  theme: dark\nuser: "测试用户"\npoll: "120"\nlive: false\ncustom_preserved: kept\n')
   const env = { ...process.env, AUTODL_APP_ROOT: isolated, AUTODL_PYTHON: python,
@@ -213,6 +214,7 @@ async function run() {
     assert.equal(state.theme, 'light')
     assert.match(await fs.readFile(path.join(isolated, '.ui', 'preferences.yaml'), 'utf8'), /custom_preserved: kept/)
     assert.match(await fs.readFile(path.join(isolated, '.ui', 'preferences.yaml'), 'utf8'), /theme: light/)
+    await evaluate("const u=document.querySelector('#monitor-user');u.value='跨页草稿';u.dispatchEvent(new Event('input',{bubbles:true}))")
     await evaluate("document.querySelector('[data-settings=servers]').click()")
     await wait(() => evaluate("!!document.querySelector('#server-form')"), '服务器设置未打开。')
     await evaluate("(() => { document.querySelector('#server-name').value='隔离服务器'; document.querySelector('#server-alias').value='example-fixture'; document.querySelector('#server-pinned').checked=true; document.querySelector('#server-form').requestSubmit(); })()")
@@ -233,6 +235,11 @@ async function run() {
     const restored = await evaluate("window.watcher.invoke('snapshot')")
     assert.equal(restored.servers[0].pinned, false)
     assert.match(await fs.readFile(path.join(isolated, '.ui', 'servers.yaml'), 'utf8'), /pinned: false/)
+    await evaluate("document.querySelector('[data-settings=monitor]').click()")
+    await wait(() => evaluate("document.querySelector('#monitor-user')?.value==='跨页草稿'"), '保存服务器后监控草稿未恢复')
+    assert.equal((await evaluate("window.watcher.invoke('snapshot')")).preferences.user, '界面验收用户')
+    await evaluate("document.querySelector('#monitor-form').requestSubmit()")
+    await wait(() => evaluate("window.watcher.invoke('snapshot').then(s=>s.preferences.user==='跨页草稿')"), '恢复草稿后保存未生效')
 
     const network = await evaluate("window.watcher.invoke('network.snapshot')")
     assert.ok(Array.isArray(network.entries))

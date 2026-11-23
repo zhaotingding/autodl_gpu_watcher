@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 import queue
 import sqlite3
 import threading
 import time
 
 from . import ai_credentials
-from .training_ai import (DEFAULTS, AnalysisControl, AnalysisError, analyze, prepare_source,
+from .training_ai import (DEFAULTS, PROMPT, AnalysisControl, AnalysisError, analyze, prepare_source,
                           interrupted_call, load_settings, settings)
 from .training_ai_usage import UsageStore
 from .training_rules import RuleError, RuleStore, task_identity
@@ -23,6 +25,7 @@ class _Request:
     started_at: float
     log_path: str
     log_selected: bool
+    input_fingerprint: str
     call: dict | None = None
     finished: bool = False
     settling: bool = False
@@ -74,17 +77,24 @@ class AIService:
         if not source.strip() or not card.get("log_path"):
             raise AnalysisError("没有可读日志；继续默认监控")
         identity = task_identity(server, card)
+        # 同一任务更换日志文件、内容、提示或模型时才需要一次新的规则生成。
+        fingerprint = hashlib.sha256(json.dumps([
+            card["log_path"], card.get("log_identity"), source, PROMPT,
+            *[config[k] for k in ("base_url", "model", "protocol", "service_tier", "prompt", "max_output_tokens")],
+        ], ensure_ascii=False).encode("utf-8")).hexdigest()
         with self._lock:
             if self.closing:
                 raise AnalysisError("应用正在退出，不再接受 AI 请求")
             if self.busy:
                 raise AnalysisError("已有 AI 请求进行中；继续默认监控，不会重复发送")
             entry = dict(self.store.entries.get(identity, {}))
+            if entry.get("profile") and entry.get("input_fingerprint") == fingerprint:
+                return identity
             entry.update(message="正在更新专用规则" if entry.get("profile") else "默认监控 · 正在生成专用规则",
                          attempted=True, request_state="running")
             self.store.put(identity, entry)  # 发送前确认尝试状态落盘，重开不能自动重复收费。
             request = _Request(identity, server.id, config, AnalysisControl(), time.time(),
-                               card["log_path"], bool(card.get("log_selected", False)))  # 待更新来源随请求保存，不覆盖生效中的来源。
+                               card["log_path"], bool(card.get("log_selected", False)), fingerprint)
             request.control.on_call = lambda call: self._capture(request, call)
             self._request, self.busy = request, identity
             self.revision += 1
@@ -137,7 +147,8 @@ class AIService:
                 value = {key: item for key, item in value.items() if key not in {"profile", "rule_origin", "generation_note"}}
             entry.update(value)
             if request and value.get("profile") and not error:
-                entry.update(log_path=request.log_path, log_selected=request.log_selected)  # 验证后的规则与来源一次落盘，失败仍使用旧组合。
+                entry.update(log_path=request.log_path, log_selected=request.log_selected,
+                             input_fingerprint=request.input_fingerprint)  # 规则与已验证输入一次落盘。
         entry.update(attempted=True, request_state="interrupted" if cancelled else "failed" if error else "completed")
         try:
             self.store.put(identity, entry)

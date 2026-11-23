@@ -105,7 +105,7 @@ def save_settings(endpoint, username, enabled, password, root, auth_mode=None):
     if password:
         ai_credentials.save_secret("telemetry", source, password)  # 空输入保留当前来源的已有密码。
     path, preferences = _preferences(root)
-    preferences["telemetry"] = {"endpoint": endpoint, "username": username, "password_auth": bool(enabled),
+    preferences["telemetry"] = {**preferences.get("telemetry", {}), "endpoint": endpoint, "username": username, "password_auth": bool(enabled),
                                 "auth_mode": auth_mode}
     write_settings(path, preferences)  # 合并原偏好，不能丢掉用户名、间隔和电源开关。
 

@@ -47,7 +47,8 @@ def load_servers(path):
         item.setdefault("pinned", True)  # 旧配置保留已有可见页，仅内存兼容，不自动改写个人文件。
         if {name.strip() for name in item.get("scripts", "").split(",")} == {"train.py", "trainer.py", "train_net.py"}:
             item["scripts"] = DEFAULT_SCRIPTS  # 仅迁移旧默认值，不放宽用户自定义范围，也不改写文件。
-    servers = [TrainingServer(**item).validate() for item in data]
+    servers = [TrainingServer(**{key: value for key, value in item.items()
+                                 if key in TrainingServer.__dataclass_fields__}).validate() for item in data]
     if len({item.id for item in servers}) != len(servers) or len({item.entry for item in servers if item.entry}) != sum(bool(item.entry) for item in servers):
         raise ValueError("服务器ID或AutoDL绑定入口重复")
     return servers
@@ -56,4 +57,5 @@ def load_servers(path):
 def save_servers(path, servers):
     for server in servers:
         server.validate()
-    write_settings(path, [asdict(item) for item in servers])
+    existing = {row["id"]: row for row in read_settings(path)} if settings_source(path).exists() else {}
+    write_settings(path, [{**existing.get(item.id, {}), **asdict(item)} for item in servers])

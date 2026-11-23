@@ -86,6 +86,23 @@ class DesktopBackendTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "轻量启动器"):
                 self.backend.dispatch("icon.shortcut", {"path": str(self.root / "demo.lnk")})
 
+    def test_model_pricing_and_credential_saves_own_only_their_fields(self):
+        self.backend.dispatch("ai.save", {"settings": {"model": "fixture-model"}})
+        data = read_settings(self.backend.ai.path)
+        data.update(extra_field="keep", prompt="从磁盘保留")
+        write_settings(self.backend.ai.path, data)
+        scope = {"model": data["model"], "base_url": data["base_url"]}
+        self.backend.dispatch("ai.save", {"settings": {"pricing": {**scope, "input": 0, "currency": "CNY"}}})
+        with patch("autodl_watcher.desktop_backend.ai_credentials.save") as store:
+            self.backend.dispatch("ai.save_key", {"base_url": scope["base_url"], "key": "fixture"})
+            store.assert_called_once_with(scope["base_url"], "fixture")
+            with self.assertRaisesRegex(ValueError, "密钥归属"):
+                self.backend.dispatch("ai.save_key", {"base_url": "https://other.invalid", "key": "fixture"})
+        saved = read_settings(self.backend.ai.path)
+        self.assertEqual((saved["pricing"]["input"], saved["pricing"]["currency"]), (0, "CNY"))
+        self.assertEqual((saved["extra_field"], saved["prompt"]), ("keep", "从磁盘保留"))
+        self.assertNotIn("key", saved)
+
     def test_ico_import_keeps_authored_frames_and_reset_preserves_original_file(self):
         import autodl_watcher
         original = Path(autodl_watcher.__file__).with_name("default.ico")
@@ -196,7 +213,12 @@ class DesktopBackendTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "日志不属于"):
                 self.backend.dispatch("ai.generate", {"server_id": "demo", "task_key": card["key"], "log_path": "/other", "confirmed": True})
             generate.assert_not_called()
-            self.backend.dispatch("ai.generate", {"server_id": "demo", "task_key": card["key"], "source": "train", "confirmed": True})
+            request = {"server_id": "demo", "task_key": card["key"], "source": "train", "confirmed": True,
+                       "log_identity": card["log_identity"], "confirmed_settings": {**{
+                           k: self.backend.ai.config[k] for k in ("base_url", "model", "protocol", "service_tier")}, "max_output_tokens": 4096}}
+            with self.assertRaisesRegex(ValueError, "来源或模型"):
+                self.backend.dispatch("ai.generate", dict(request, log_identity="changed"))
+            self.backend.dispatch("ai.generate", request)
             generate.assert_called_once()
             reparse.assert_called_once_with("demo")
 

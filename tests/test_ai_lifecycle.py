@@ -53,6 +53,14 @@ class AILifecycleTest(unittest.TestCase):
         self.assertEqual(len(ai.usage.records()), 1)
         self.assertEqual(ai.poll(), {"s"})
         self.assertEqual(ai.poll(), set())
+        # 重开后相同任务／内容／模型可以复用规则。修改输入才产生第二条账单。
+        reopened = AIService(self.path, analyzer)
+        self.assertEqual(reopened.generate(self.server, self.card, SOURCE, CONFIG), identity)
+        self.assertIsNone(reopened.busy)
+        self.assertEqual(len(reopened.usage.records()), 1)
+        reopened.generate(self.server, self.card, SOURCE + "\n新采样", CONFIG)
+        self.wait_for(lambda: not reopened.busy)
+        self.assertEqual(len(reopened.usage.records()), 2)
 
     def test_shutdown_rejects_new_requests_and_accepts_inflight_completion(self):
         def analyzer(config, source, pid, **kwargs):

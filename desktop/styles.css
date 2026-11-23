@@ -575,6 +575,8 @@ tr.server-row td{
 .gpu-details dd{margin:0}
 .training-evidence{margin:6px 0 12px}
 .full-logs .terminal{height:calc(100vh - 250px);max-height:none}
+.settings-search{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.settings-search input{width:min(100%,320px)}
 .training-output{
   height:250px;
   min-height:150px;

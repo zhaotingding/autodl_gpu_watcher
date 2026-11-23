@@ -36,8 +36,8 @@ const state = {
   updates: null,
   setupShown: false,
   setupConfig: null,
-  dirtyForms: new WeakSet(),
-  formSavePromise: null,
+  settingsQuery: "",
+  drafts: new Map(),
 };
 const $ = (selector, parent = document) => parent.querySelector(selector);
 const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({
@@ -116,16 +116,17 @@ async function checkUpdates() {
 }
 
 async function requestUpdate() {
-  const form = $("#settings-content form");
-  if (form && state.dirtyForms.has(form)) {
+  if (state.drafts.size) {
     const choice = await call("desktop.confirmUnsaved");
     if (choice === 2) return;
     if (choice === 0) {
-      if (!form.reportValidity()) return;
-      state.formSavePromise = null;
-      form.requestSubmit();
-      if (!await state.formSavePromise) return;
-    } else state.dirtyForms.delete(form);
+      for (const draft of [...state.drafts.values()]) {
+        if (!draft.form.checkValidity() || !await saveSettingsForm(draft.form)) {
+          state.settingsTab = draft.tab; state.editingServer = draft.serverId; navigate("settings");
+          toast("请核对未保存的设置后重试更新。", true); return;
+        }
+      }
+    } else { state.drafts.clear(); if (state.page === "settings") await renderSettingsContent(); }
   }
   if (!$("#update-dialog").open) $("#update-dialog").showModal();
   updateStatus(await call("desktop.update.install"));
@@ -147,7 +148,7 @@ async function finishSetup(save) {
     const apiChanged = base !== state.setupConfig.base_url || model !== (state.setupConfig.model || "");
     if (key.trim() || apiChanged) {
       if (!model) { toast("请输入密钥对应的模型 ID，或跳过后在全局设置中配置。", true); return false; }
-      await call("ai.save", { settings: { ...state.setupConfig, base_url: base, model }, key });
+      await call("ai.save", { settings: { base_url: base, model }, key });
       $("#setup-key").value = "";
     }
     const theme = $("#setup-theme").value;
@@ -309,36 +310,56 @@ function taskCard(card, server) {
 
 function settingsPage() {
   const tabs = [["monitor", "AutoDL 监控"], ["servers", "服务器连接"], ["ai", "AI 规则"], ["usage", "用量与消费"], ["icon", "应用图标"]];
-  return `<div class="settings-tabs" role="tablist">${tabs.map(([id, label]) => `<button type="button" role="tab" aria-selected="${state.settingsTab === id}" class="tab-button ${state.settingsTab === id ? "active" : ""}" data-settings="${id}">${label}</button>`).join("")}</div><div class="settings-content" id="settings-content"></div>`;
+  return `<label class="settings-search">查找设置 <input id="settings-search" type="search" value="${escapeHtml(state.settingsQuery)}" placeholder="监控、SSH、密钥、费用…" /></label><div class="settings-tabs" role="tablist">${tabs.map(([id, label]) => `<button type="button" role="tab" aria-selected="${state.settingsTab === id}" class="tab-button ${state.settingsTab === id ? "active" : ""}" data-settings="${id}" data-keywords="${({monitor:"GPU Telemetry 密码 电源 开机 外观 主题",servers:"主机 SSH 固定 路径",ai:"模型 密钥 接口 计价 提示词",usage:"Token 账本 费用",icon:"快捷方式 ICO"})[id]}">${label}</button>`).join("")}</div><div class="settings-content" id="settings-content"></div>`;
 }
 
 function monitorSettings(snapshot) {
   const preferences = snapshot.preferences || {};
   const telemetry = preferences.telemetry || {};
   return `<form id="monitor-form"><section class="form-section"><h2>监控与调度</h2><div class="form-grid">${field("monitor-user", "本人用户名", preferences.user)}${field("monitor-poll", "采样间隔 / 秒", preferences.poll || 60, "number", 'min="1" required')}
-    ${check("monitor-live", "启用真实自动开机（会产生费用）", preferences.live)}${check("monitor-convert", "关闭本账号全部无卡实例（会中断实例）", preferences.convert_no_gpu)}</div><p class="form-note">已运行的监控沿用启动时配置，保存后下次启动生效。</p></section>
-    <section class="form-section"><h2>GPU 采集站</h2><div class="form-grid">${field("telemetry-endpoint", "API 地址", telemetry.endpoint || "", "url")}${select("telemetry-mode", "认证方式", [["form", "站点密码登录（/login）"], ["basic", "HTTP Basic"]], telemetry.auth_mode || "form")}${field("telemetry-user", "用户名（Basic）", telemetry.username)}${field("telemetry-password", "站点密码", "", "password", 'autocomplete="new-password" placeholder="留空保留已保存密码"')}${check("telemetry-enabled", "启用站点密码认证", telemetry.password_auth)}</div><p class="form-note">密码保存在 Windows 凭据管理器，输入新密码后启用认证。保存完成后刷新服务器核验。</p></section>
-    <div class="toolbar">${button("telemetry-delete-password", "删除此站点密码", 'class="quiet danger"')}</div>
-    <section class="form-section"><h2>外观</h2><div class="form-grid">${select("theme-choice", "界面主题", [["dark", "深色"], ["light", "浅色"]], snapshot.theme || "dark")}</div></section><div class="form-actions"><button class="primary" type="submit">保存监控设置</button></div></form>`;
+    ${check("monitor-live", "启用真实自动开机（会产生费用）", preferences.live)}${check("monitor-convert", "关闭本账号全部无卡实例（会中断实例）", preferences.convert_no_gpu)}</div><p class="form-note">已运行的监控沿用启动时配置，保存后下次启动生效。</p><div class="form-actions"><button class="primary" type="submit">保存监控设置</button></div></section></form>
+    <form id="telemetry-form"><section class="form-section"><h2>GPU 采集站</h2><div class="form-grid">${field("telemetry-endpoint", "API 地址", telemetry.endpoint || "", "url")}${select("telemetry-mode", "认证方式", [["form", "站点密码登录（/login）"], ["basic", "HTTP Basic"]], telemetry.auth_mode || "form")}${field("telemetry-user", "用户名（Basic）", telemetry.username)}${field("telemetry-password", "站点密码", "", "password", 'autocomplete="new-password" placeholder="留空保留已保存密码"')}${check("telemetry-enabled", "启用站点密码认证", telemetry.password_auth)}</div><p class="form-note">密码保存在 Windows 凭据管理器，输入新密码后启用认证。保存完成后刷新服务器核验。</p></section>
+    <div class="toolbar">${button("telemetry-delete-password", "删除此站点密码", 'class="quiet danger"')}<button type="submit">保存采集站</button></div></form>
+    <section class="form-section"><h2>外观</h2><div class="form-grid">${select("theme-choice", "界面主题", [["dark", "深色"], ["light", "浅色"]], snapshot.theme || "dark")}</div></section>`;
 }
 
 function serverSettings(snapshot) {
   const servers = snapshot.servers || [];
   const existing = servers.find((server) => server.id === state.editingServer);
   const server = existing || { id: "", name: "", ssh_alias: "", python: "python3", project: "", entry: "", scripts: "train.py,trainer.py,train_*.py", stalled_minutes: 120, pinned: false };
-  return `<div class="server-layout"><div class="server-list">${servers.map((item) => `<button type="button" class="${item.id === state.editingServer ? "active" : ""}" data-edit-server="${escapeHtml(item.id)}">${escapeHtml(item.name)}</button>`).join("")}${button("new-server", "＋ 添加服务器", 'class="add-server"')}</div><div><h2 class="form-section">${existing ? escapeHtml(existing.name) : "添加服务器"}</h2><form id="server-form"><div class="form-grid">${field("server-name", "显示名称", server.name, "text", "required")}${field("server-alias", "SSH 别名", server.ssh_alias, "text", "required")}${field("server-python", "远程 Python", server.python, "text", "required")}${field("server-project", "远程项目目录", server.project, "text", 'placeholder="可选，远程绝对路径"')}${field("server-entry", "AutoDL 入口", server.entry, "text", 'placeholder="可选，例如 autodl-203-1"')}${field("server-scripts", "脚本 / 通配符", server.scripts, "text", "required")}${field("server-stalled", "无进展提醒 / 分钟", server.stalled_minutes, "number", 'min="1" required')}${check("server-pinned", "固定在导航栏", server.pinned)}</div><p class="form-note">SSH 凭据使用系统 OpenSSH 配置。连接字段修改在下次启动训练监控时生效。</p><div class="form-actions">${existing ? button("open-server", "打开训练页") : ""}<button type="submit" class="primary">保存连接</button></div></form></div></div>`;
+  return `<div class="server-layout"><div class="server-list">${servers.map((item) => `<button type="button" class="${item.id === state.editingServer ? "active" : ""}" data-edit-server="${escapeHtml(item.id)}">${escapeHtml(item.name)}</button>`).join("")}${button("new-server", "＋ 添加服务器", 'class="add-server"')}</div><div><h2 class="form-section">${existing ? escapeHtml(existing.name) : "添加服务器"}</h2><form id="server-form" data-server="${escapeHtml(server.id)}"><div class="form-grid">${field("server-name", "显示名称", server.name, "text", "required")}${field("server-alias", "SSH 别名", server.ssh_alias, "text", "required")}${field("server-python", "远程 Python", server.python, "text", "required")}${field("server-project", "远程项目目录", server.project, "text", 'placeholder="可选，远程绝对路径"')}${field("server-entry", "AutoDL 入口", server.entry, "text", 'placeholder="可选，例如 autodl-203-1"')}${field("server-scripts", "脚本 / 通配符", server.scripts, "text", "required")}${field("server-stalled", "无进展提醒 / 分钟", server.stalled_minutes, "number", 'min="1" required')}${check("server-pinned", "固定在导航栏", server.pinned)}</div><p class="form-note">SSH 凭据使用系统 OpenSSH 配置。连接字段修改在下次启动训练监控时生效。</p><div class="form-actions">${existing ? button("open-server", "打开训练页") : ""}<button type="submit" class="primary">保存连接</button></div></form></div></div>`;
 }
 
 function aiSettingsForm(config, hasKey) {
-  const pricing = config.pricing || {};
-  return `<form id="ai-form"><section class="form-section"><h2>全局模型接口</h2><div class="form-grid">${field("ai-base", "API 基础地址", config.base_url || "https://api.openai.com/v1", "url", "required")}${select("ai-protocol", "接口协议", [["responses", "Responses"], ["chat", "Chat Completions"]], config.protocol || "responses")}${field("ai-model", "模型 ID", config.model || "", "text", "required")}${select("ai-tier", "响应等级", [["flex", "Flex"], ["default", "Standard"]], config.service_tier || "flex")}${field("ai-key", "API 密钥", "", "password", `autocomplete="new-password" placeholder="${hasKey ? "留空保留此地址的已存密钥" : "输入自己的 API 密钥"}"`)}${check("ai-auto", "新训练自动生成监控规则（每任务一次，会外发日志并产生费用）", config.auto_generate)}</div><p class="form-note">这些设置适用于所有服务器。保存完成后，生成规则时才会调用模型。</p></section>
-    <section class="form-section"><h2>规则生成指令</h2><div class="form-grid">${field("ai-max", "日志字符预算", config.max_log_chars || 200000, "number", 'min="1000" max="2000000" required')}<label for="ai-prompt">全局提示词</label><textarea id="ai-prompt" rows="7" required>${escapeHtml(config.prompt || "")}</textarea></div><p class="form-note">专用规则在本地复用于后续采样。手动发送前显示所选训练原日志，超出预算时明确拒绝。</p></section>
-    <section class="form-section"><h2>估计消费单价</h2><div class="form-grid">${field("price-input", "输入 / 百万 Token", pricing.input ?? "", "number", 'min="0" step="any"')}${field("price-output", "输出 / 百万 Token", pricing.output ?? "", "number", 'min="0" step="any"')}${field("price-cached", "缓存命中 / 百万", pricing.cached ?? "", "number", 'min="0" step="any"')}${field("price-write", "缓存写入 / 百万", pricing.write ?? "", "number", 'min="0" step="any"')}${field("price-flex", "Flex 系数", pricing.flex_multiplier ?? "", "number", 'min="0.001" step="any"')}${field("price-cny", "美元 / 人民币汇率", pricing.usd_cny ?? "", "number", 'min="0.001" step="any"')}</div><p class="form-note">单价单位为美元。使用你的服务商实际计价，留空的金额显示为未知。</p></section><div class="form-actions"><span class="key-state">${hasKey ? "当前地址已保存密钥" : "当前地址尚未配置密钥"}</span>${button("ai-delete-key", "删除此地址密钥", 'class="quiet danger"')}<button type="submit" class="primary">保存 AI 设置</button></div></form>`;
+  const pricing = config.pricing?.base_url === config.base_url && config.pricing.model === config.model ? config.pricing : {};
+  return `<form id="ai-form"><section class="form-section"><h2>全局模型接口</h2><div class="form-grid">${field("ai-base", "API 基础地址", config.base_url || "https://api.openai.com/v1", "url", "required")}${select("ai-protocol", "接口协议", [["responses", "Responses"], ["chat", "Chat Completions"]], config.protocol || "responses")}${field("ai-model", "模型 ID", config.model || "", "text", "required")}${select("ai-tier", "响应等级", [["flex", "Flex"], ["default", "Standard"]], config.service_tier || "flex")}${check("ai-auto", "新训练自动生成监控规则（每任务一次，会外发日志并产生费用）", config.auto_generate)}</div><p class="form-note">这些设置适用于所有服务器。保存完成后，生成规则时才会调用模型。</p></section>
+    <section class="form-section"><h2>规则生成指令</h2><div class="form-grid">${field("ai-output", "输出预算 / Token（含推理）", config.max_output_tokens, "number", 'min="1" step="1" required')}${field("ai-max", "日志字符预算", config.max_log_chars || 200000, "number", 'min="1000" max="2000000" required')}<label for="ai-prompt">全局提示词</label><textarea id="ai-prompt" rows="7" required>${escapeHtml(config.prompt || "")}</textarea></div><p class="form-note">专用规则在本地复用于后续采样。手动发送前显示所选训练原日志，超出预算时明确拒绝。</p></section>
+    <div class="form-actions"><button type="submit" class="primary">保存模型与规则设置</button></div></form>
+    <form id="ai-key-form" data-base="${escapeHtml(config.base_url)}"><section class="form-section"><h2>接口密钥</h2><p class="detail-meta">${escapeHtml(config.base_url)}</p><div class="form-grid">${field("ai-key", "API 密钥", "", "password", `autocomplete="new-password" placeholder="${hasKey ? "留空保留此地址的已存密钥" : "输入自己的 API 密钥"}"`)}</div><div class="form-actions">${button("ai-delete-key", "删除此地址密钥", 'class="quiet danger"')}<button type="submit">替换密钥</button></div></section></form>
+    <form id="pricing-form" data-base="${escapeHtml(config.base_url)}" data-model="${escapeHtml(config.model)}"><section class="form-section"><h2>估计消费单价</h2><p class="detail-meta">${escapeHtml(config.base_url)} · ${escapeHtml(config.model || "请先保存模型")}</p><div class="form-grid">${select("price-currency", "原币", [["USD", "USD · 美元"], ["CNY", "CNY · 人民币"]], pricing.currency || "USD")}${field("price-input", "输入 / 百万 Token", pricing.input ?? "", "number", 'min="0" step="any"')}${field("price-output", "输出 / 百万 Token", pricing.output ?? "", "number", 'min="0" step="any"')}${field("price-cached", "缓存命中 / 百万", pricing.cached ?? "", "number", 'min="0" step="any"')}${field("price-write", "缓存写入 / 百万", pricing.write ?? "", "number", 'min="0" step="any"')}${field("price-flex", "Flex 系数", pricing.flex_multiplier ?? "", "number", 'min="0.001" step="any"')}${field("price-cny", "美元 / 人民币汇率", pricing.usd_cny ?? "", "number", 'min="0.001" step="any"')}</div><p class="form-note">按服务商原币记录估算消费，汇率用于将美元折合人民币。</p></section><div class="form-actions"><button type="submit">保存计价</button></div></form>`;
 }
 
+function formKey(form) {
+  return JSON.stringify([form.id, form.dataset.server || "", form.dataset.base || "", form.dataset.model || ""]);
+}
+function rememberEdit(input) {
+  const form = input.closest("#settings-content form");
+  if (!form || !input.id || (input.id === "server-pinned" && form.dataset.server)) return;
+  const key = formKey(form);
+  const draft = state.drafts.get(key) || { form, fields: new Set(), tab: state.settingsTab, serverId: state.editingServer };
+  draft.fields.add(input.id);
+  state.drafts.set(key, draft);
+}
+function filterSettings() {
+  const query = state.settingsQuery.trim().toLowerCase();
+  document.querySelectorAll("[data-settings]").forEach(tab => {
+    tab.hidden = !(tab.textContent + " " + tab.dataset.keywords).toLowerCase().includes(query);
+  });
+}
 async function renderSettingsContent() {
   const target = $("#settings-content");
   if (!target || !state.snapshot) return;
+  filterSettings();
   if (state.settingsTab === "monitor") target.innerHTML = monitorSettings(state.snapshot);
   if (state.settingsTab === "servers") target.innerHTML = serverSettings(state.snapshot);
   if (state.settingsTab === "ai") {
@@ -361,6 +382,18 @@ async function renderSettingsContent() {
   if (state.settingsTab === "icon") {
     const icon = state.snapshot.icon || {};
     target.innerHTML = `<section class="panel"><div class="panel-header"><h2>应用程序图标</h2></div><div class="panel-content"><p>使用项目默认图标，或导入自己的 ICO / PNG。</p><p class="detail-meta top-gap">${escapeHtml(icon.path || icon.message || "项目默认图标")}</p><div class="toolbar">${button("icon-import", "选择图标", 'class="primary"')}${button("icon-reset", "恢复项目默认")}${button("icon-shortcut", "导出启动快捷方式")}</div><p class="form-note">ICO 保留作者提供的全部尺寸。窗口与磁盘 EXE 图标由各自入口加载。</p></div></section>`;
+  }
+  // 只恢复本窗口里编辑过的字段；其他项使用刚从后台读取的值。
+  for (const form of target.querySelectorAll("form")) {
+    const draft = state.drafts.get(formKey(form));
+    if (!draft) continue;
+    for (const id of draft.fields) {
+      const old = draft.form.elements.namedItem(id), input = form.elements.namedItem(id);
+      if (!old || !input) continue;
+      if (input.type === "checkbox") input.checked = old.checked;
+      else input.value = old.value;
+    }
+    draft.form = form;
   }
 }
 
@@ -442,9 +475,13 @@ function render() {
   }
 }
 
-async function refresh() {
+function refresh() {
   if (state.desktopClosing) return;
-  if (state.refreshing) { state.refreshQueued = true; return; }
+  if (state.refreshing) { state.refreshQueued = true; return state.refreshPromise; }
+  state.refreshPromise = readPage();
+  return state.refreshPromise;
+}
+async function readPage() {
   const generation = state.viewGeneration;
   const params = viewParams();
   state.refreshing = true;
@@ -473,7 +510,7 @@ async function refresh() {
     if (!state.snapshot || state.loadedView !== state.page) $("#page").innerHTML = empty("页面读取失败", error.message || String(error));
   } finally {
     state.refreshing = false;
-    if (state.refreshQueued) { state.refreshQueued = false; void refresh(); }
+    if (state.refreshQueued) { state.refreshQueued = false; return refresh(); }
   }
 }
 
@@ -520,9 +557,13 @@ function renderLogDialog(server, card, result, choices, explain) {
   });
   $("#generate-rule")?.addEventListener("click", async (event) => {
     try {
-      if (!await confirmAction("生成并应用监控规则", `将向配置的 AI 接口发送 ${number($("#rule-source").value.length)} 字符训练日志，可能产生费用。确认开始？`)) return;
-      await call("ai.generate", { server_id: server.id, task_key: card.key, log_path: path, source: $("#rule-source").value, confirmed: true }, event.currentTarget);
-      toast("规则生成请求已启动，结果会更新到训练卡片。后续采样复用规则。");
+      const source = $("#rule-source").value;
+      const { settings } = await call("ai.settings");
+      const scope = { base_url: settings.base_url, model: settings.model, protocol: settings.protocol, service_tier: settings.service_tier, max_output_tokens: settings.max_output_tokens };
+      if (!await confirmAction("生成并应用监控规则", `${server.name} · PID ${card.pid}\n${path}\n${scope.base_url} · ${scope.model} · ${scope.service_tier} · 输出上限 ${scope.max_output_tokens} Token\n确认发送所选 ${number(source.length)} 字符日志？新请求可能产生费用。`)) return;
+      const outcome = await call("ai.generate", { server_id: server.id, task_key: card.key, log_path: path, source,
+        log_identity: result.card.log_identity, confirmed_settings: scope, confirmed: true }, event.currentTarget);
+      toast(outcome.message);
       $("#detail-dialog").close();
       await refresh();
     } catch (_) { /* 生成失败保留待发送内容供用户修正。 */ }
@@ -531,18 +572,6 @@ function renderLogDialog(server, card, result, choices, explain) {
 
 function selectedServer() {
   return state.snapshot?.servers?.find((server) => server.id === state.page);
-}
-
-function collectMonitorForm() {
-  const password = $("#telemetry-password").value;
-  return {
-    ...state.snapshot.preferences,
-    user: $("#monitor-user").value.trim(), poll: $("#monitor-poll").value,
-    live: $("#monitor-live").checked, convert_no_gpu: $("#monitor-live").checked && $("#monitor-convert").checked,
-    ui: { ...state.snapshot.preferences?.ui, theme: $("#theme-choice").value },
-    telemetry: { endpoint: $("#telemetry-endpoint").value.trim(), username: $("#telemetry-user").value.trim(),
-      auth_mode: $("#telemetry-mode").value, password_auth: $("#telemetry-enabled").checked || Boolean(password), password },
-  };
 }
 
 // 全局事件委托保持表格刷新后的按钮可用，表单在后台状态轮询时保持用户输入。
@@ -635,7 +664,7 @@ document.addEventListener("click", async (event) => {
     }
     if (action === "ai-delete-key") {
       if (!await confirmAction("删除 API 密钥", "确认删除当前接口地址已保存的 API 密钥？")) return;
-      await call("ai.delete_key", { base_url: $("#ai-base").value.trim() }, target);
+      await call("ai.delete_key", { base_url: target.form.dataset.base }, target);
       toast("此地址密钥已删除。");
       return renderSettingsContent();
     }
@@ -660,51 +689,65 @@ document.addEventListener("click", async (event) => {
   } catch (_) { /* call已显示具体错误，保留页面和输入供用户修正。 */ }
 });
 
-async function saveSettingsForm(event) {
-  event.preventDefault();
+async function saveSettingsForm(form, submitter = null) {
   if (state.desktopClosing) return false;
-  const submitter = event.submitter;
+  const val = id => form.elements.namedItem(id).value;
+  const checked = id => form.elements.namedItem(id).checked;
+  const key = formKey(form);
   try {
-    if (event.target.id === "basic-setup-form") return await finishSetup(true);
-    if (event.target.id === "monitor-form") {
-      const preferences = collectMonitorForm();
-      if (preferences.live && !state.snapshot.preferences.live && !await confirmAction("启用真实自动开机", "启用后下次启动平台监控可能执行真实开关机并产生费用。确认保存？")) return false;
-      await call("preferences.save", { preferences }, submitter);
-      $("#telemetry-password").value = "";
-      applyTheme(preferences.ui.theme);
-      toast("监控设置已保存，当前任务下次启动时采用新配置。");
-    }
-    if (event.target.id === "server-form") {
-      const old = state.snapshot.servers.find((server) => server.id === state.editingServer);
-      const server = { id: old?.id || `server-${Date.now()}`, name: $("#server-name").value.trim(), ssh_alias: $("#server-alias").value.trim(), python: $("#server-python").value.trim(), project: $("#server-project").value.trim(), entry: $("#server-entry").value.trim(), scripts: $("#server-scripts").value.trim(), stalled_minutes: Number($("#server-stalled").value), pinned: $("#server-pinned").checked };
+    if (form.id === "basic-setup-form") return await finishSetup(true);
+    if (form.id === "monitor-form") {
+      const live = checked("monitor-live");
+      if (live && !form.elements.namedItem("monitor-live").defaultChecked && !await confirmAction("启用真实自动开机", "保存后，下次启动监控并确认时可以执行电源操作。")) return false;
+      await call("preferences.save", { preferences: { user: val("monitor-user").trim(), poll: val("monitor-poll"),
+        live, convert_no_gpu: live && checked("monitor-convert") } }, submitter);
+      toast("已保存，下次启动监控时生效。");
+    } else if (form.id === "telemetry-form") {
+      await call("preferences.save", { preferences: { telemetry: {
+        endpoint: val("telemetry-endpoint").trim(), username: val("telemetry-user").trim(),
+        auth_mode: val("telemetry-mode"), password_auth: checked("telemetry-enabled") || Boolean(val("telemetry-password")),
+        password: val("telemetry-password") } } }, submitter);
+      form.elements.namedItem("telemetry-password").value = "";
+      toast("采集站设置已保存。");
+    } else if (form.id === "server-form") {
+      const server = { id: form.dataset.server || crypto.randomUUID(), name: val("server-name").trim(), ssh_alias: val("server-alias").trim(),
+        python: val("server-python").trim(), project: val("server-project").trim(), entry: val("server-entry").trim(),
+        scripts: val("server-scripts").trim(), stalled_minutes: Number(val("server-stalled")) };
+      if (!form.dataset.server) server.pinned = checked("server-pinned");
       await call("servers.save", { server }, submitter);
-      state.editingServer = server.id;
+      if (form.isConnected) state.editingServer = server.id;
       toast("服务器连接已保存。");
+    } else if (form.id === "ai-form") {
+      const settings = { base_url: val("ai-base").trim(), protocol: val("ai-protocol"), model: val("ai-model").trim(),
+        service_tier: val("ai-tier"), auto_generate: checked("ai-auto"), prompt: val("ai-prompt"), max_log_chars: Number(val("ai-max")), max_output_tokens: Number(val("ai-output")) };
+      if (settings.auto_generate && !form.elements.namedItem("ai-auto").defaultChecked && !await confirmAction("自动生成训练规则", "新任务会向 AI 接口发送日志并产生费用。确认开启？")) return false;
+      await call("ai.save", { settings }, submitter);
+      toast("模型与规则设置已保存。");
+    } else if (form.id === "pricing-form") {
+      const pricing = { model: form.dataset.model, base_url: form.dataset.base, currency: val("price-currency") };
+      for (const [field, id] of [["input", "price-input"], ["output", "price-output"], ["cached", "price-cached"], ["write", "price-write"], ["flex_multiplier", "price-flex"], ["usd_cny", "price-cny"]]) {
+        pricing[field] = val(id) === "" ? null : Number(val(id));
+      }
+      await call("ai.save", { settings: { pricing } }, submitter);
+      toast("计价已保存。");
+    } else if (form.id === "ai-key-form") {
+      if (val("ai-key").trim()) await call("ai.save_key", { base_url: form.dataset.base, key: val("ai-key") }, submitter);
+      form.elements.namedItem("ai-key").value = "";
+      toast("接口凭据已确认。");
     }
-    if (event.target.id === "ai-form") {
-      const settings = { ...state.aiSettings, base_url: $("#ai-base").value.trim(), protocol: $("#ai-protocol").value, model: $("#ai-model").value.trim(), service_tier: $("#ai-tier").value, auto_generate: $("#ai-auto").checked, prompt: $("#ai-prompt").value, max_log_chars: Number($("#ai-max").value) };
-      if (settings.auto_generate && !state.aiSettings.auto_generate && !await confirmAction("自动生成训练规则", "新任务会自动向 AI 接口发送日志并产生费用，每任务首次调用。确认启用？")) return false;
-      settings.pricing = { model: settings.model, base_url: settings.base_url };
-      for (const [key, id] of [["input", "price-input"], ["output", "price-output"], ["cached", "price-cached"], ["write", "price-write"], ["flex_multiplier", "price-flex"], ["usd_cny", "price-cny"]]) settings.pricing[key] = $("#" + id).value === "" ? null : Number($("#" + id).value);
-      await call("ai.save", { settings, key: $("#ai-key").value }, submitter);
-      $("#ai-key").value = "";
-      state.aiSettings = settings;
-      toast("AI 设置已保存。");
-    }
+    state.drafts.delete(key);
     await refresh();
-    state.dirtyForms.delete(event.target);
-    if (event.target.id === "server-form") renderSettingsContent();
+    if (form.isConnected && ["server-form", "ai-form", "ai-key-form"].includes(form.id)) await renderSettingsContent();
     return true;
-  } catch (_) { return false; /* 保持表单内容，凭据只存在于当前输入框和本次IPC调用。 */ }
+  } catch (_) { return false; }
 }
-document.addEventListener("submit", (event) => {
-  state.formSavePromise = saveSettingsForm(event);
+document.addEventListener("submit", event => {
+  event.preventDefault();
+  void saveSettingsForm(event.target, event.submitter);
 });
 
 document.addEventListener("change", async (event) => {
-  const form = event.target.closest("form");
-  const autoPin = event.target.id === "server-pinned" && state.snapshot.servers.some(server => server.id === state.editingServer);
-  if (form && !autoPin && !["theme-choice", "setup-theme"].includes(event.target.id)) state.dirtyForms.add(form);
+  rememberEdit(event.target);
   if (event.target.id === "filter-host" || event.target.id === "filter-gpu") {
     if (event.target.id === "filter-host") state.hostFilter = event.target.value;
     else state.gpuFilter = event.target.value;
@@ -716,8 +759,8 @@ document.addEventListener("change", async (event) => {
     render();
   }
   if (event.target.id === "network-auto") state.networkAutomatic = event.target.checked;
-  if (event.target.id === "monitor-live" && !event.target.checked) $("#monitor-convert").checked = false;
-  if (event.target.id === "telemetry-password" && event.target.value) $("#telemetry-enabled").checked = true;
+  if (event.target.id === "monitor-live" && !event.target.checked) { $("#monitor-convert").checked = false; rememberEdit($("#monitor-convert")); }
+  if (event.target.id === "telemetry-password" && event.target.value) { $("#telemetry-enabled").checked = true; rememberEdit($("#telemetry-enabled")); }
   if (["theme-choice", "setup-theme"].includes(event.target.id)) {
     try {
       const theme = event.target.value;
@@ -730,9 +773,8 @@ document.addEventListener("change", async (event) => {
   if (event.target.id === "server-pinned" && state.editingServer) {
     const saved = state.snapshot.servers.find((server) => server.id === state.editingServer);
     if (!saved) return;
-    const { status, snapshot, ...server } = saved;
     try {
-      await call("servers.save", { server: { ...server, pinned: event.target.checked } });
+      await call("servers.pin", { server_id: saved.id, pinned: event.target.checked });
       await refresh();
       toast(event.target.checked ? "已固定到导航栏。" : "已取消固定，监控继续。");
     } catch (_) { event.target.checked = saved.pinned; }
@@ -740,8 +782,8 @@ document.addEventListener("change", async (event) => {
 });
 
 document.addEventListener("input", (event) => {
-  const form = event.target.closest("form");
-  if (form) state.dirtyForms.add(form);
+  rememberEdit(event.target);
+  if (event.target.id === "settings-search") { state.settingsQuery = event.target.value; filterSettings(); }
   if (event.target.id === "network-filter") {
     state.networkFilter = event.target.value;
     render();

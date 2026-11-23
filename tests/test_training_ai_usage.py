@@ -92,6 +92,34 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(official['pricing']['input'],.10)
         self.assertIsNone(settings(CONFIG)['pricing']['input'])
 
+    def test_native_currency_is_counted_once_and_missing_exchange_rate_keeps_original(self):
+        usd, _ = self.call([event()], {**CONFIG_PRICE, "pricing": {**CONFIG_PRICE["pricing"], "usd_cny": None}})
+        cny, _ = self.call([event()], {**CONFIG_PRICE, "pricing": {**CONFIG_PRICE["pricing"], "currency": "CNY"}})
+        self.assertIsNotNone(usd["call"]["usd"])
+        self.assertIsNone(usd["call"]["cny"])
+        self.assertIsNone(cny["call"]["usd"])
+        self.assertAlmostEqual(cny["call"]["cny"], usd["call"]["usd"])
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = UsageStore(Path(folder) / "usage.sqlite3")
+            for data in (usd, cny):
+                ledger.record(data["call"])
+            self.assertIn("USD 0.000117 · CNY 0.000117", ledger.summary())
+
+    def test_output_budget_and_interrupted_request_evidence(self):
+        import requests
+        result, payload = self.call([event()], {**CONFIG_PRICE, "max_output_tokens": 5500})
+        self.assertEqual(payload["max_output_tokens"], 5500)
+        self.assertEqual(result["call"]["max_output_tokens"], 5500)
+        for failure, submission, amount in [(requests.ConnectTimeout(), "not_sent", 0),
+                                            (requests.ReadTimeout(), "unknown", None)]:
+            with patch("autodl_watcher.training_ai.ai_credentials.read", return_value="test-only-key"), \
+                 patch("autodl_watcher.training_ai.requests.Session") as factory:
+                factory.return_value.__enter__.return_value.post.side_effect = failure
+                with self.assertRaises(AnalysisError) as caught:
+                    analyze(CONFIG_PRICE, SOURCE, 10)
+            self.assertEqual(caught.exception.call["submission"], submission)
+            self.assertEqual(caught.exception.call["usd"], amount)
+
     def test_prompt_persists_changes_payload_and_keeps_fixed_contract(self):
         prompt='重点监控Dice、FID、学习率和验证阶段。'
         result,payload=self.call([event()],{**CONFIG_PRICE,'prompt':prompt})

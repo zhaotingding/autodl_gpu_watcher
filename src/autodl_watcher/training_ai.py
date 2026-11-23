@@ -9,6 +9,7 @@ import time
 from urllib.parse import urlsplit
 
 import requests
+from urllib3.exceptions import NewConnectionError
 from . import ai_credentials
 from .training_events import ANSI_ESCAPE, dictionary  # 日志清理与字典解析统一使用纯事件层。
 from .training_rules import EmptyRulesError, local_profile, validate_profile
@@ -18,6 +19,7 @@ from .network_activity import attach_requests
 
 DEFAULTS = {"base_url": "https://api.openai.com/v1", "protocol": "responses", "model": "", "service_tier": "flex"}
 DEFAULT_LOG_CHARS = 200000  # 手动输入预算可配置；超出时拒绝发送，不静默截掉训练阶段。
+DEFAULT_OUTPUT_TOKENS = 4096
 
 
 class AnalysisError(ValueError):
@@ -93,6 +95,10 @@ def settings(values):
         raise AnalysisError("单次日志字符上限须为整数") from None
     if not 1000 <= result["max_log_chars"] <= 2000000:
         raise AnalysisError("单次日志字符上限须为1000至2000000；请按模型上下文和费用选择")
+    budget = values.get("max_output_tokens", DEFAULT_OUTPUT_TOKENS)
+    if isinstance(budget, bool) or not str(budget).isdigit() or int(budget) < 1:
+        raise AnalysisError("模型输出 Token 预算须为正整数")
+    result["max_output_tokens"] = int(budget)
     result["pricing"] = pricing_settings({**result, **({"pricing": values["pricing"]} if "pricing" in values else {})})
     return result
 
@@ -104,10 +110,16 @@ def load_settings(path):
 
 
 def save_settings(path, values, key=""):
-    config = settings(values)
+    saved = read_settings(path) if settings_source(path).exists() else {}
+    if not isinstance(saved, dict):
+        raise AnalysisError("AI 设置须为 YAML 对象")
+    merged = {**saved, **values}
+    if isinstance(values.get("pricing"), dict):
+        merged["pricing"] = {**(saved.get("pricing") or {}), **values["pricing"]}
+    config = settings(merged)
     if key.strip():
         ai_credentials.save(config["base_url"], key)
-    write_settings(path, config)
+    write_settings(path, {**saved, **config, "pricing": {**(merged.get("pricing") or {}), **config["pricing"]}})
     return config
 
 
@@ -182,7 +194,7 @@ def _stream(response, protocol, seconds=180, metadata=None, control=None, observ
         if not isinstance(event, dict) or event.get("error"):
             raise AnalysisError("API 返回错误；请检查接口配置和账户状态")
         final = event.get("response") if isinstance(event.get("response"), dict) else event
-        for name in ("usage", "model", "service_tier"):
+        for name in ("usage", "model", "service_tier", "id"):
             if final.get(name) is not None:
                 metadata[name] = final[name]
         if observe:
@@ -239,16 +251,21 @@ def analyze(config, source, pid=None, *, control=None):
     seconds = 900 if config["service_tier"] == "flex" else 180
     if config["protocol"] == "responses":
         route = "/responses"
-        payload.update(input=messages, store=False, max_output_tokens=4096)
+        payload.update(input=messages, store=False, max_output_tokens=config["max_output_tokens"])
     else:
         route = "/chat/completions"
-        payload.update(messages=messages, max_completion_tokens=4096, stream_options={"include_usage": True})
+        payload.update(messages=messages, max_completion_tokens=config["max_output_tokens"], stream_options={"include_usage": True})
     metadata = {}
     call = {"time": time.time(), "model": config["model"], "base_url": config["base_url"],
-            "requested_tier": config["service_tier"], "status": "请求失败"}
+            "requested_tier": config["service_tier"], "protocol": config["protocol"], "submission": "unknown",
+            "max_output_tokens": config["max_output_tokens"], "status": "请求失败"}
     def observe():
         call.update(actual_model=metadata.get("model", ""), actual_tier=metadata.get("service_tier", ""),
                     tokens=tokens(metadata.get("usage")))
+        if metadata.get("id"):
+            call["response_id"] = metadata["id"]
+        if call["submission"] == "not_sent":
+            call["tokens"] = dict.fromkeys(call["tokens"], 0)
         call.update(estimate(call, config))
         if control:
             control.publish(call)
@@ -260,6 +277,7 @@ def analyze(config, source, pid=None, *, control=None):
             attach_requests(session, "AI规则生成")  # 仅观察已获授权的这次请求，不触发额外收费调用。
             with session.post(config["base_url"] + route, json=payload, headers={"Authorization": "Bearer " + key},
                               timeout=(10, seconds), stream=True, allow_redirects=False) as response:
+                call["submission"] = "responded"
                 if control:
                     control.bind(response)
                     control.check()
@@ -275,8 +293,14 @@ def analyze(config, source, pid=None, *, control=None):
                         raise
                     note = "AI返回空规则；已生成并验证本地结构化日志专用规则，未自动重试"
                 call["status"] = "规则有效"
-    except requests.RequestException:
+    except requests.RequestException as exc:
+        # 本次调用只有一次 POST。读超时、已发请求的断流均无法据此判定为免费。
+        cause = exc.args[0] if exc.args else None
+        if call["submission"] == "unknown" and (isinstance(exc, requests.ConnectTimeout) or
+                isinstance(getattr(cause, "reason", None), NewConnectionError)):
+            call["submission"] = "not_sent"
         failure = AnalysisError("AI 请求已取消；费用可能已产生，未自动重试" if control and control.cancelled else
+                                "API 未能建立连接，本次请求未提交" if call["submission"] == "not_sent" else
                                 "API 网络连接失败或超时；未自动重试，请确认服务端账单后再手动尝试")
     except ValueError as exc:
         failure = AnalysisError(str(exc))

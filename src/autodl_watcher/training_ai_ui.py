@@ -123,8 +123,10 @@ class AISettings(ttk.Frame):
         self.prompt.pack(fill="both", expand=True)
         self.prompt.insert("1.0", config.get("prompt", DEFAULT_PROMPT))
         ttk.Button(prompt, text="恢复默认提示词（保存后生效）", command=self.reset_prompt).pack(anchor="e", pady=8)
-        ThemeLabel(pricing, text="Standard 单价：美元 / 百万Token；Flex 按下方系数折算。\n与当前模型及地址绑定；费用按调用时单价保存，修改不会重算历史。", wraplength=620).grid(row=0, column=0, columnspan=2, sticky="w", pady=8)
         prices = pricing_settings(config)
+        self.pricing_currency = tk.StringVar(value=prices["currency"])
+        ThemeLabel(pricing, text="每百万 Token 单价的原币").grid(row=0, column=0, sticky="w", padx=8)
+        ttk.Combobox(pricing, textvariable=self.pricing_currency, state="readonly", values=("USD", "CNY")).grid(row=0, column=1)
         self.price_scope = (prices["base_url"], prices["model"])
         self.prices = {}
         for row, (name, label) in enumerate((("input", "普通输入"), ("cached", "缓存命中"), ("write", "缓存写入"), ("output", "输出"), ("flex_multiplier", "Flex 系数"), ("usd_cny", "美元兑人民币估算汇率")), 1):
@@ -156,6 +158,7 @@ class AISettings(ttk.Frame):
             return
         for name, value in LUNA_PRICES.items():
             self.prices[name].set(str(value))
+        self.pricing_currency.set("USD")
         self.price_scope = ("https://api.openai.com/v1", "gpt-6-luna")
 
     def refresh_usage(self):
@@ -215,7 +218,7 @@ class AISettings(ttk.Frame):
                     var.set("")
                 raise ValueError("模型或地址已变更，旧单价已清空；请填写新单价，或留空再次保存（费用未知）。")
             values.update(auto_generate=self.auto.get(), prompt=self.prompt.get("1.0", "end-1c"), max_log_chars=self.log_limit.get(),
-                          pricing={**prices, "base_url": scope[0], "model": scope[1]})
+                            pricing={**prices, "base_url": scope[0], "model": scope[1], "currency": self.pricing_currency.get()})
             config = save_settings(self.path, values, self.key.get())
             self.key.delete(0, "end")
             self.variables["base_url"].set(config["base_url"])
