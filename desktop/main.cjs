@@ -23,7 +23,7 @@ const entry = 'autogpu://app/index.html'
 const pythonIndex = process.argv.indexOf('--python')
 const python = pythonIndex >= 0 ? process.argv[pythonIndex + 1] : process.env.AUTODL_PYTHON
 const methods = new Set([
-  'snapshot', 'preferences.save', 'servers.save', 'servers.pin', 'monitor.start', 'monitor.stop', 'monitor.refresh',
+  'snapshot', 'preferences.save', 'servers.save', 'servers.pin', 'monitor.plan', 'monitor.start', 'monitor.stop', 'monitor.refresh',
   'login.start', 'login.finish', 'training.start', 'training.stop', 'training.log', 'network.snapshot',
   'ai.settings', 'ai.save', 'ai.save_key', 'ai.delete_key', 'ai.generate', 'ai.usage', 'telemetry.delete_password',
   'icon.settings', 'icon.import', 'icon.reset', 'icon.shortcut', 'shutdown',

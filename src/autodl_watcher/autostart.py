@@ -12,6 +12,7 @@ from .collectors import (
     filter_samples_to_platform_candidates,
 )
 from .config import AutoStartConfig, AutoStartTarget, MonitorConfig
+from .collectors.platform import PowerConfirmationError
 from .models import AvailabilityAlert, GpuSample, PlatformHost
 
 
@@ -275,7 +276,7 @@ class AutoStartCoordinator:  # 自动开机协调器。
                 try:
                     response = self.platform.post_api_json(  # 私有云页面对无卡实例使用 release=now。
                         "/api/v2/instance/power_off", {"instance_uuid": target.instance_uuid, "release": "now"})
-                except PlatformAuthenticationError:  # 明确 401/403 时正常走登录恢复，不留下待关机状态。
+                except (PlatformAuthenticationError, PowerConfirmationError):
                     self.pending_switch = None
                     self._pending_alert = None
                     self._switch_shutdown_sent = False
@@ -321,7 +322,7 @@ class AutoStartCoordinator:  # 自动开机协调器。
                 "/api/v2/instance/power_on",
                 { "instance_uuid": target.instance_uuid, "start_mode": target.start_mode, },
             )
-        except PlatformAuthenticationError:  # 明确未认证时服务端没有受理，可在登录恢复后重试。
+        except (PlatformAuthenticationError, PowerConfirmationError):
             self._switch_power_on_sent = False
             raise
         code = str(response.get("code", ""))  # HTTP 成功不等于业务成功，还要检查 AutoDL 的业务 code。
@@ -429,7 +430,7 @@ class AutoStartCoordinator:  # 自动开机协调器。
                 try:
                     response = self.platform.post_api_json(
                         "/api/v2/instance/power_off", {"instance_uuid": uuid, "release": "now"})
-                except PlatformAuthenticationError:
+                except (PlatformAuthenticationError, PowerConfirmationError):
                     del self._released_no_gpu[uuid]  # 明确未认证，平台未受理本次请求。
                     raise
                 except Exception as exc:
@@ -437,6 +438,7 @@ class AutoStartCoordinator:  # 自动开机协调器。
                 if str(response.get("code", "")) != "Success":
                     return result("shutdown_failed", f"{name} 无卡关机被拒绝：{response.get('msg', '')}；不重复关机。")
                 sent += 1
+                print(f"已受理关机：{name} · 实例 {uuid}", flush=True)
             if sent:
                 return result("shutdown_requested", f"已请求关闭 {sent} 个其它入口的无卡实例，等待全部关机后启动原目标。")
             if any(by_uuid[uuid]["status"] != "shutdown" for uuid in self._released_no_gpu):
@@ -446,7 +448,7 @@ class AutoStartCoordinator:  # 自动开机协调器。
                 self.pending_switch, self._pending_alert = target, alert  # 尚未发关机也锁定原目标，后续轮继续核对，不能消耗空闲事件。
                 return result("shutdown_pending", "其它无卡实例仍在启动或关闭中，等待全部释放额度。")
             return None
-        except PlatformAuthenticationError:
+        except (PlatformAuthenticationError, PowerConfirmationError):
             raise
         except Exception as exc:
             return result("instance_state_blocked", f"完整账号实例列表或关机前状态无法核对：{exc}")

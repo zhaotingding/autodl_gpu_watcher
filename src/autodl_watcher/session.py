@@ -14,9 +14,12 @@ def emit_platform_hosts(hosts):
     print(HOSTS_PREFIX + json.dumps(rows, ensure_ascii=False), flush=True)  # 资源更新不冒充新的开机资格核验。
 
 
-def emit_session(status, message):  # 只传会话状态与核验时间，不传令牌或浏览器资料。
+def emit_session(status, message, *, account=None, release_candidates=()):  # 电源确认只用身份与候选实例，不取凭据。
     payload = {"status": status, "message": message,
                "checked_at": datetime.now().isoformat(timespec="seconds")}
+    if account:
+        payload["account"] = account
+        payload["release_candidates"] = list(release_candidates)
     print(SESSION_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
 
 

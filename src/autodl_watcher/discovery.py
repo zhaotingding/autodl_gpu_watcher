@@ -49,7 +49,17 @@ def discover(root=None, config=None):  # 子进程模式：采集结果编码为
             print("容器实例查询失败，自动开机资格未核验；平台仍可只读监控。", flush=True)
         rows = discovery_rows(config, hosts, instances)
         print(DATA_PREFIX + json.dumps(rows, ensure_ascii=False), flush=True)
-        emit_session("valid", "主机接口核验成功")
+        account = None
+        if any(row[2] == "可开机" for row in rows):
+            try:
+                account = collector.account_reference()
+            except PlatformAuthenticationError:
+                raise
+            except Exception:
+                print("主机列表已读取，电源操作的账号身份尚未核验。", flush=True)
+        candidates = [{"entry": row["machine_name"], "instance_uuid": row["instance_uuid"]}
+                      for row in instances or () if row.get("status") == "running" and row.get("start_mode") == "non_gpu"]
+        emit_session("valid", "主机接口核验成功", account=account, release_candidates=candidates)
         if hosts:
             try:
                 validate_telemetry_endpoint(config.telemetry.endpoint)

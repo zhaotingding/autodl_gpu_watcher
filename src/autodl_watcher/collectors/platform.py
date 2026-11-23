@@ -34,6 +34,10 @@ class InstanceIdentityError(PlatformTransientError):
     pass
 
 
+class PowerConfirmationError(RuntimeError):
+    """发送电源请求前，当前身份或运行状态与用户确认不再相符。"""
+
+
 class OccupancySnapshotMismatchError(RuntimeError):  # 占用弹窗与目标入口/平台空位互相矛盾，拒绝把该轮数据当成事实。
     pass
 
@@ -186,6 +190,8 @@ class PlatformBrowserCollector:  # AutoDL 平台数据采集器 — 通过 Playw
         self._authorization: str | None = None        # 内存中的 API 令牌
         self._machine_list_payload: dict[str, Any] | None = None
         self._instance_tenant_uuid: str | None = None  # 仅在本次浏览器会话内缓存实例列表页面的租户标识。
+        self.confirmed_power: dict | None = None
+        self.power_stop_file: Path | None = None
         self._page_filters = {}  # 每页保留一个本地CDP会话，关闭页面时释放引用。
 
     def start(self) -> None:  # 启动（或复用）Playwright 浏览器实例。
@@ -429,6 +435,18 @@ class PlatformBrowserCollector:  # AutoDL 平台数据采集器 — 通过 Playw
         finally:
             response.dispose()  # APIResponse 不随 Python 引用回收；每轮保留会占用 context 的响应体存储。
 
+    def account_reference(self):
+        """使用当前会话的身份接口与已捕获的实例列表租户交叉核对，仅返回两个标识。"""
+        response = self.post_api_json("/api/v2/user/get", {})
+        identity = response.get("data")
+        if response.get("code") != "Success" or not isinstance(identity, dict):
+            raise PlatformTransientError("无法核验当前账号身份")
+        user, tenant = identity.get("user_uuid"), identity.get("tenant_uuid")
+        expected_tenant = self._instance_tenant_uuid or (self.confirmed_power or {}).get("account", {}).get("tenant_uuid")
+        if not isinstance(user, str) or not user.strip() or not tenant or tenant != expected_tenant:
+            raise PlatformTransientError("当前账号与实例列表租户无法核对")
+        return {"user_uuid": user, "tenant_uuid": tenant}
+
     def post_api_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:  # 使用已保存的浏览器会话发送同源 POST API 请求。
         self.start()
         assert self._context is not None
@@ -438,6 +456,24 @@ class PlatformBrowserCollector:  # AutoDL 平台数据采集器 — 通过 Playw
         if self._authorization is None:
             raise PlatformTransientError( "当前页面未捕获到 Authorization；没有 401/403 或 /login 证据，" "本轮不按登录失效处理。" )
 
+        scope = self.confirmed_power
+        if path in {"/api/v2/instance/power_on", "/api/v2/instance/power_off"} and scope:
+            identifier = payload["instance_uuid"]
+            if path.endswith("/power_off"):
+                if not scope["convert_no_gpu"] or not any(row["instance_uuid"] == identifier for row in scope["release_candidates"]):
+                    raise PowerConfirmationError(f"实例 {identifier} 未列入本次关机确认，请刷新核对")
+            elif identifier != scope["instance_uuid"] or payload["start_mode"] != scope["mode"]:
+                raise PowerConfirmationError("开机实例或模式与本次确认不同")
+            try:
+                account = self.account_reference()
+            except PlatformAuthenticationError:
+                raise
+            except (PlaywrightError, RuntimeError) as exc:
+                raise PowerConfirmationError("当前账号无法核验，请刷新后重新确认") from exc
+            if account != scope["account"]:
+                raise PowerConfirmationError("登录账号与本次电源确认不同，请重新确认")
+            if self.power_stop_file is not None and self.power_stop_file.exists():
+                raise PowerConfirmationError("账号核验期间已请求停止监控")
         try:
             with self._api_response(path, payload) as response:
                 if response.status in {401, 403}:

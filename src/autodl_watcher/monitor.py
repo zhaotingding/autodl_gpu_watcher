@@ -19,7 +19,7 @@ from .collectors import (
     filter_samples_to_platform_candidates,
 )
 from .collectors.telemetry import TelemetryUnavailable
-from .collectors.platform import InstanceIdentityError
+from .collectors.platform import InstanceIdentityError, PowerConfirmationError
 from .config import AutoStartTarget, validate_telemetry_endpoint
 from .evaluator import AvailabilityEvaluator
 from .login import LocalStartupError, interactive_login
@@ -124,6 +124,14 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
         email_notifier = EmailNotifier(config.notification.subject_prefix)
 
     platform_collector = PlatformBrowserCollector(config.platform)   # 浏览器 → AutoDL 平台
+    confirmed = getattr(args, "confirmed_power", None)
+    if confirmed is not None:
+        if (not args.live or len(selected_targets) != 1 or selected_targets[0].instance_uuid != confirmed["instance_uuid"]
+                or selected_targets[0].start_mode != confirmed["mode"] or config.platform.api_base_url != confirmed["platform"]
+                or not config.auto_start.enabled):
+            parser.error("实例或平台配置在确认后发生变化，请重新确认")
+        platform_collector.confirmed_power = confirmed
+        platform_collector.power_stop_file = args.stop_file
     telemetry_collector = TelemetryApiCollector(config.telemetry)    # HTTP   → Telemetry API
 
     occupancy = OccupancyObserver(config, platform_collector, evaluator, selected_host, selected_auto_start.enabled)
@@ -357,6 +365,12 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
                 else:
                     text = "\n".join(lines)
                     print(_red_terminal_text(text) if level == "error" else _green_terminal_text(text) if level == "success" else text, flush=True)
+            except PowerConfirmationError as exc:
+                message = f"本次电源请求未发送，后续操作已停止：{exc}"
+                if args.ui:
+                    emit_session("unknown", message)
+                print("WATCHER_STATUS " + message, flush=True)
+                break
             except PlatformAuthenticationError as exc:
                 if args.ui:
                     emit_gpu_samples([], [], config.monitor.stale_after_seconds, "本轮采集不可用")

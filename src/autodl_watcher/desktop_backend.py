@@ -95,6 +95,8 @@ class DesktopBackend:
         self.logs = deque(maxlen=2000)
         self.log_sequence = 0
         self.session = dict(status="unknown", message="会话尚未核验", checked_at="")
+        self.power_account = None
+        self.release_candidates = []
         self.hosts = []
         self.gpu_snapshot = dict(samples=[], error="尚未采样")
         self.process = None
@@ -153,6 +155,9 @@ class DesktopBackend:
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         self.process, self.job = process, task
+        if task in {"login", "discover"}:
+            self.power_account = None
+            self.release_candidates = []
         self.session = dict(status="checking", message="等待人工登录后核验" if task == "login" else "正在核验平台接口", checked_at="")
         self.status = {"login": "请在专用Edge完成登录，再完成登录同步", "monitor": "监控已启动，等待首次采集", "discover": "正在刷新服务器"}[task]
         self._append(self.status, "pending")
@@ -184,6 +189,9 @@ class DesktopBackend:
                 self.network.add_observation(json.loads(line[len(NETWORK_PREFIX):]))
             elif line.startswith(SESSION_PREFIX):
                 self.session = json.loads(line[len(SESSION_PREFIX):])
+                if self.session.get("account") or self.session.get("status") in {"invalid", "unknown"}:
+                    self.power_account = self.session.get("account")
+                    self.release_candidates = self.session.get("release_candidates", [])
             elif line.startswith(HOSTS_PREFIX):
                 previous = {item["entry"]: item for item in self.hosts}
                 self.hosts = [{"entry": entry, "slots": slots,
@@ -354,7 +362,7 @@ class DesktopBackend:
                     self.training.register(item)
             return asdict(server)
 
-    def _monitor_command(self, params):
+    def _monitor_plan(self, params):
         validate_telemetry_endpoint(self.config.telemetry.endpoint)
         values = {**self.preferences, **params}
         entry, user = str(values.get("entry", "")), str(values.get("user", "")).strip()
@@ -366,10 +374,26 @@ class DesktopBackend:
         target = next((item for item in self.config.auto_start.targets if item.machine_name == entry and item.enabled and item.instance_uuid), None)
         if live and (target is None or not self.config.auto_start.enabled):
             raise ValueError("此入口尚未配置启用的开机实例")
-        command = self._worker_command("monitor", "--config", str(default_config_path(self.root)), "--host", normalize_host(entry),
-            "--entry", entry, "--user", user, "--poll-seconds", str(poll), "--ui", "--live" if live else "--monitor-only",
+        if live and not self.power_account:
+            raise ValueError("请先刷新服务器核验电源操作所用账号，或在设置中选择仅监控")
+        plan = {"entry": entry, "user": user, "poll": poll, "live": live,
+                "convert_no_gpu": live and values.get("convert_no_gpu") is True}
+        if live:
+            plan.update(account=self.power_account, platform=self.config.platform.api_base_url,
+                        instance_uuid=target.instance_uuid, mode=target.start_mode,
+                        release_candidates=list(self.release_candidates) if plan["convert_no_gpu"] else [])
+        return plan
+
+    def _monitor_command(self, params):
+        plan = self._monitor_plan(params)
+        if (plan["live"] or params.get("confirmed_power")) and params.get("confirmed_power") != plan:
+            raise ValueError("请重新核对本次账号、入口、实例和电源操作")
+        command = self._worker_command("monitor", "--config", str(default_config_path(self.root)), "--host", normalize_host(plan["entry"]),
+            "--entry", plan["entry"], "--user", plan["user"], "--poll-seconds", str(plan["poll"]), "--ui", "--live" if plan["live"] else "--monitor-only",
             "--no-login", "--stop-file", str(self.stop_file))
-        if values.get("convert_no_gpu") is True and live:
+        if plan["live"]:
+            command += ["--confirmed-power", json.dumps(plan, ensure_ascii=False)]
+        if plan["convert_no_gpu"]:
             command.append("--convert-no-gpu")
         return command
 
@@ -459,6 +483,9 @@ class DesktopBackend:
             raise ValueError("操作参数须为对象")
         if method == "snapshot":
             return self.snapshot(**params)
+        if method == "monitor.plan":
+            with self._lock:
+                return self._monitor_plan(params)
         if method == "preferences.save":
             return self.save_preferences(params.get("preferences", params))
         if method in {"servers.save", "servers.upsert"}:

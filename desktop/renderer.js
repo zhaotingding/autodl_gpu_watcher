@@ -614,11 +614,16 @@ document.addEventListener("click", async (event) => {
     if (action === "update-install") return await requestUpdate();
     const server = selectedServer();
     if (action === "monitor-start") {
-      const preferences = state.snapshot.preferences || {};
-      if (preferences.live && !await confirmAction("启动自动开机监控", "当前已开启真实自动开机，满足条件时会执行电源操作并可能产生费用。确认使用当前配置启动？")) return;
       state.monitorEntry = $("#monitor-entry").value;
-      await call("preferences.save", { preferences: { entry: state.monitorEntry } });
-      await call("monitor.start", { ...preferences, entry: state.monitorEntry }, target);
+      const entry = state.monitorEntry;
+      const plan = await call("monitor.plan", { entry });
+      if (plan.live) {
+        const candidates = plan.release_candidates.map(row => row.entry + " · " + row.instance_uuid);
+        const action = plan.convert_no_gpu ? "启动目标实例，本次可关闭的无卡实例：" + (candidates.length ? "\n" + candidates.join("\n") : "无") : "启动目标实例";
+        if (!await confirmAction("确认电源监控", `${action}，可能产生费用。\n平台 ${plan.platform}\n租户 ${plan.account.tenant_uuid} · 账号 ${plan.account.user_uuid}\n${entry} · 实例 ${plan.instance_uuid} · 模式 ${plan.mode}\n占用用户名 ${plan.user} · 每 ${plan.poll} 秒采样`)) return;
+      }
+      await call("preferences.save", { preferences: { entry } });
+      await call("monitor.start", { entry, confirmed_power: plan.live ? plan : null }, target);
     }
     if (action === "monitor-stop") await call("monitor.stop", {}, target);
     if (action === "platform-refresh") await call("monitor.refresh", {}, target);

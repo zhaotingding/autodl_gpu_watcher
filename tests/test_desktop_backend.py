@@ -103,6 +103,38 @@ class DesktopBackendTest(unittest.TestCase):
         self.assertEqual((saved["extra_field"], saved["prompt"]), ("keep", "从磁盘保留"))
         self.assertNotIn("key", saved)
 
+    def test_restored_live_option_requires_this_account_target_and_action(self):
+        entry = "autodl-203-1"
+        self.backend.preferences.update(live=True, entry=entry, user="本人")
+        self.backend.hosts = [{"entry": entry, "eligibility": "可开机"}]
+        self.backend.power_account = {"tenant_uuid": "org", "user_uuid": "one"}
+        plan = self.backend.dispatch("monitor.plan", {"entry": entry})
+        with patch.object(self.backend, "_launch") as launch:
+            for change in ({"account": {"tenant_uuid": "org", "user_uuid": "other"}}, {"instance_uuid": "other"},
+                           {"convert_no_gpu": True}):
+                with self.assertRaisesRegex(ValueError, "重新核对"):
+                    self.backend.dispatch("monitor.start", {"entry": entry, "confirmed_power": {**plan, **change}})
+            launch.assert_not_called()
+            self.backend.dispatch("monitor.start", {"entry": entry, "confirmed_power": plan})
+            cmd = launch.call_args.args[1]
+            self.assertEqual(json.loads(cmd[cmd.index("--confirmed-power") + 1]), plan)
+
+    def test_account_switch_is_detected_before_sending_either_power_request(self):
+        from autodl_watcher.collectors.platform import PlatformBrowserCollector, PowerConfirmationError
+        collector = PlatformBrowserCollector(self.backend.config.platform)
+        collector._context, collector._authorization = Mock(), "fixture"
+        collector.confirmed_power = {"account": {"user_uuid": "first", "tenant_uuid": "org"},
+                                     "instance_uuid": "fixture", "mode": "gpu", "convert_no_gpu": True,
+                                     "release_candidates": [{"entry": "mock", "instance_uuid": "fixture"}]}
+        with patch.object(collector, "account_reference", return_value={"user_uuid": "other", "tenant_uuid": "org"}), \
+             patch.object(collector, "_api_response") as post:
+            for action in ("power_on", "power_off"):
+                with self.assertRaisesRegex(PowerConfirmationError, "账号与本次电源确认不同"):
+                    collector.post_api_json("/api/v2/instance/" + action, {"instance_uuid": "fixture", "start_mode": "gpu"})
+            with self.assertRaisesRegex(PowerConfirmationError, "未列入"):
+                collector.post_api_json("/api/v2/instance/power_off", {"instance_uuid": "appeared-later"})
+            post.assert_not_called()
+
     def test_ico_import_keeps_authored_frames_and_reset_preserves_original_file(self):
         import autodl_watcher
         original = Path(autodl_watcher.__file__).with_name("default.ico")

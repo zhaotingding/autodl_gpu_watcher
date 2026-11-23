@@ -1,5 +1,6 @@
 """命令行组合入口；采样与电源流程统一由 monitor.run_monitor 执行。"""
 import argparse
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -24,6 +25,7 @@ def _build_parser(default_host: str) -> argparse.ArgumentParser:  # 构建 CLI �
     parser.add_argument("--poll-seconds", type=positive_seconds, help="采样间隔（秒）")
     parser.add_argument("--ui", action="store_true", help=argparse.SUPPRESS)  # GUI接收图表及整组日志消息。
     parser.add_argument("--stop-file", type=Path, help="UI 的安全停止信号文件")
+    parser.add_argument("--confirmed-power", type=json.loads, help=argparse.SUPPRESS)
     parser.add_argument("--max-cycles", type=int, default=0, help="限定轮数，0 为持续运行")
     parser.add_argument("--no-login", action="store_true", help="登录失效时退出，由 UI 完成登录")
     parser.add_argument("--convert-no-gpu", action="store_true", help="目标达标时关闭当前账号全部无卡实例，再有卡开机；需固定 --entry 和 --live。")
