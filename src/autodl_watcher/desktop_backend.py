@@ -263,7 +263,7 @@ class DesktopBackend:
         lines = list(islice(reversed(self.logs), take))
         return {"cursor": self.log_sequence, "reset": reset, "lines": lines[::-1], "limit": limit}
 
-    def snapshot(self, view=None, server_id=None, section=None, filters=None, log_after=0, show_log=True):
+    def snapshot(self, view=None, server_id=None, section=None, filters=None, log_after=0, show_log=True, show_history=False):
         """桌面按当前页选取已有采样；不带参数的调用保留旧版完整快照契约。"""
         if view not in {None, "shell", "platform", "server", "settings", "logs", "network"}:
             raise ValueError("未知的桌面视图")
@@ -283,8 +283,11 @@ class DesktopBackend:
                     sample = self.training.snapshot(server.id)
                     if selected and sample:
                         # 原日志仅在打开详情时从同一张任务卡取回，轮询不复制探针原文。
+                        cards = sample.get("cards", ())
                         sample = {k: v for k, v in sample.items() if k not in {"tasks", "cards"}} | {
-                            "cards": [{k: v for k, v in card.items() if k != "details"} for card in sample.get("cards", ())]}
+                            "history_count": sum(bool(card.get("history")) for card in cards),
+                            "cards": [{k: v for k, v in card.items() if k != "details"}
+                                      for card in cards if show_history or not card.get("history")]}
                     item["snapshot"] = sample
                 state["servers"].append(item)
             if view is None:

@@ -225,8 +225,8 @@ async function run() {
     assert.equal(state.servers.length, 1)
     assert.equal(state.servers[0].pinned, true)
     assert.equal(state.servers[0].status.active, false)
-    await wait(() => evaluate(`!!document.querySelector('[data-page="${server.id}"]')`), '固定的服务器未出现在导航。')
-    await evaluate(`document.querySelector('[data-page="${server.id}"]').click()`)
+    await wait(() => evaluate(`!!document.querySelector('[data-page="server:${server.id}"]')`), '固定的服务器未出现在导航。')
+    await evaluate(`document.querySelector('[data-page="server:${server.id}"]').click()`)
     await wait(() => evaluate("!!document.querySelector('[data-action=training-start]')"), '独立训练页面未打开。')
     await evaluate("document.querySelector('[data-action=server-settings]').click()")
     await wait(() => evaluate("!!document.querySelector('#server-pinned')"), '连接设置入口未打开。')
@@ -240,6 +240,23 @@ async function run() {
     assert.equal((await evaluate("window.watcher.invoke('snapshot')")).preferences.user, '界面验收用户')
     await evaluate("document.querySelector('#monitor-form').requestSubmit()")
     await wait(() => evaluate("window.watcher.invoke('snapshot').then(s=>s.preferences.user==='跨页草稿')"), '恢复草稿后保存未生效')
+
+    await evaluate("window.watcher.invoke('servers.save',{id:'logs',name:'日志服务器',ssh_alias:'fixture-logs',pinned:true}).then(()=>refresh())")
+    await evaluate("document.querySelector('[data-page=\"server:logs\"]').click()")
+    await wait(() => evaluate("!!document.querySelector('[data-action=training-start]')"), '旧服务器ID与日志页重名时无法定位')
+    await evaluate("document.querySelector('#logs-nav').click()")
+    await wait(() => evaluate("!!document.querySelector('.full-logs') && !state.refreshing"), '独立日志入口未打开')
+    const scrolled = await evaluate(`(() => {
+      const rows = Array.from({length:140}, (_, i) => ({seq:i+1,level:'normal',text:'采样 '+(i+1)}))
+      state.logLines=rows; state.logCursor=140; render()
+      const y=()=>document.querySelector('[data-seq="65"]').getBoundingClientRect().top
+      const pane=document.querySelector('#realtime-output')
+      pane.scrollTop=y()-pane.getBoundingClientRect().top+pane.scrollTop+3
+      const before=y()
+      state.logLines=rows.slice(10).concat({seq:141,level:'success',text:'最新采样'}); state.logCursor=141; render()
+      return Math.abs(y()-before)
+    })()`)
+    assert.ok(scrolled <= 1, '前部记录淘汰后当前阅读行发生跳动：'+scrolled)
 
     const network = await evaluate("window.watcher.invoke('network.snapshot')")
     assert.ok(Array.isArray(network.entries))
@@ -310,7 +327,7 @@ async function run() {
       await evaluate("state.snapshot.theme='light'; applyTheme('light'); state.renderingKey=''; render()")
       await capture('platform-light.png')
       await evaluate("state.snapshot.theme='dark'; applyTheme('dark')")
-      await evaluate('showFixturePage(state.snapshot.servers[0].id)')
+      await evaluate('showFixturePage("server:" + state.snapshot.servers[0].id)')
       await capture('training-dark.png')
       await evaluate("state.snapshot.theme='light'; applyTheme('light'); state.renderingKey=''; render()")
       await capture('training-light.png')

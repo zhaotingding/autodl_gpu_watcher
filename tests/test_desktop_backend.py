@@ -194,6 +194,11 @@ class DesktopBackendTest(unittest.TestCase):
         self.assertNotIn("snapshot", a)
         self.assertNotIn("tasks", b["snapshot"])
         self.assertEqual(b["snapshot"]["cards"], [{"key": "b", "status": "运行中"}])
+        self.backend.training.states["b"]["snapshot"]["cards"].append({"key": "old", "history": True, "details": "旧原文"})
+        visible = self.backend.snapshot(view="server", server_id="b")["servers"][1]["snapshot"]
+        self.assertEqual((visible["history_count"], len(visible["cards"])), (1, 1))
+        history = self.backend.snapshot(view="server", server_id="b", show_history=True)["servers"][1]["snapshot"]
+        self.assertEqual(history["cards"][-1], {"key": "old", "history": True})
         for i in range(40):
             self.backend._append(str(i))
         preview = self.backend.snapshot(view="platform")["log_batch"]

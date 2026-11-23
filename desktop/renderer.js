@@ -176,7 +176,8 @@ function viewParams() {
   if (state.page === "settings") return { view: "settings", section: state.settingsTab };
   if (state.page === "logs") return { view: "logs", log_after: state.logCursor };
   if (state.page === "network") return { view: "network" };
-  return { view: "server", server_id: state.page };
+  const id = state.page.slice("server:".length);
+  return { view: "server", server_id: id, show_history: state.showHistory.has(id) };
 }
 
 function navigate(page) {
@@ -203,7 +204,7 @@ function renderNavigation(snapshot) {
   state.navigationKey = key;
   $("#navigation").innerHTML = `<button type="button" class="nav-item ${state.page === "platform" ? "active" : ""}" data-page="platform"><span aria-hidden="true">▦</span>AutoDL 平台</button>
     ${visible.length ? '<div class="nav-divider"></div><div class="nav-section">训练服务器</div>' : ""}
-    ${visible.map((server) => `<button type="button" class="nav-item ${state.page === server.id ? "active" : ""}" data-page="${escapeHtml(server.id)}"><span class="dot ${server.status?.active ? "running" : ""}"></span>${escapeHtml(server.name)}</button>`).join("")}
+    ${visible.map((server) => `<button type="button" class="nav-item ${state.page === "server:" + server.id ? "active" : ""}" data-page="server:${escapeHtml(server.id)}"><span class="dot ${server.status?.active ? "running" : ""}"></span>${escapeHtml(server.name)}</button>`).join("")}
     ${!servers.length ? `<button type="button" class="nav-item" data-action="add-server">＋ 添加服务器</button>` : ""}`;
   $("#settings-nav").classList.toggle("active", state.page === "settings");
   $("#network-nav").classList.toggle("active", state.page === "network");
@@ -273,7 +274,7 @@ function trainingPage(server) {
   const snapshot = server.snapshot;
   const cards = snapshot?.cards || [];
   const visible = cards.filter((card) => !card.history || state.showHistory.has(server.id));
-  const history = cards.filter((card) => card.history).length;
+  const history = snapshot?.history_count || 0;
   const processes = snapshot?.gpu_processes || [];
   const gpuRows = (snapshot?.gpus || []).flatMap((gpu) => {
     const gpuProcesses = processes.filter((process) => process.gpu_index === gpu.index);
@@ -435,7 +436,7 @@ function render() {
   $("#version").textContent = `v${snapshot.app?.version || snapshot.version || ""}`;
   $("#backend-status").textContent = "Python 后台已就绪";
   $("#global-status").textContent = state.desktopMessage || snapshot.worker?.status || "后台就绪";
-  const selected = (snapshot.servers || []).find((server) => server.id === state.page);
+  const selected = selectedServer();
   const titles = { platform: "AutoDL 平台算力", logs: "监控日志", settings: "全局设置", network: "网络连接详情" };
   $("#page-title").textContent = titles[state.page] || selected?.name || "服务器";
   $("#eyebrow").textContent = selected ? "SSH 训练监控" : state.page === "settings" ? "配置与偏好" : "资源与训练";
@@ -450,12 +451,15 @@ function render() {
   const key = JSON.stringify(state.page === "platform" ? [state.page, snapshot.platform, state.showRecent, state.logCursor, snapshot.worker, snapshot.session, snapshot.preferences]
     : state.page === "logs" ? [state.page, state.logCursor]
     : state.page === "network" ? [state.page, state.network, state.networkView, state.networkFilter, state.networkAutomatic]
-      : [state.page, selected, state.showHistory.has(state.page)]);
+      : [state.page, selected, state.showHistory.has(selected?.id)]);
   if (state.renderingKey === key) return;
   state.renderingKey = key;
   const current = $("#realtime-output");
   const followLog = state.jumpToLatest || !current || current.scrollTop + current.clientHeight >= current.scrollHeight - 30;
   const logPosition = current?.scrollTop || 0;
+  const logTop = current?.getBoundingClientRect().top;
+  const anchor = followLog ? null : [...current.children].find(line => line.getBoundingClientRect().bottom > logTop);
+  const offset = anchor ? anchor.getBoundingClientRect().top - current.getBoundingClientRect().top : 0;
   const resourceScroll = $(".resource-table")?.scrollTop || 0;
   const focusedId = document.activeElement?.id;
   const intervalValue = $("#training-interval")?.value;
@@ -464,7 +468,16 @@ function render() {
   $("#page").innerHTML = state.page === "platform" ? platformPage(snapshot) : state.page === "logs" ? logsPage() : state.page === "network" ? renderNetwork()
     : selected ? trainingPage(selected) : empty("服务器已移除", "在全局设置中添加连接。");
   const output = $("#realtime-output");
-  if (output) output.scrollTop = followLog ? output.scrollHeight : logPosition;
+  if (output) {
+    output.scrollTop = followLog ? output.scrollHeight : logPosition;
+    output.scrollLeft = current?.scrollLeft || 0;
+    if (anchor?.dataset.seq) {
+      const line = output.querySelector(`[data-seq="${anchor.dataset.seq}"]`);
+      // 环形缓冲淘汰早期行时，按仍在阅读的行号及像素偏移恢复位置。
+      if (line) output.scrollTop += line.getBoundingClientRect().top - output.getBoundingClientRect().top - offset;
+      else output.scrollTop = 0;
+    }
+  }
   state.jumpToLatest = false;
   if ($(".resource-table")) $(".resource-table").scrollTop = resourceScroll;
   if (["filter-host", "filter-gpu", "monitor-entry"].includes(focusedId)) document.getElementById(focusedId)?.focus({preventScroll:true});
@@ -571,7 +584,7 @@ function renderLogDialog(server, card, result, choices, explain) {
 }
 
 function selectedServer() {
-  return state.snapshot?.servers?.find((server) => server.id === state.page);
+  return state.snapshot?.servers?.find((server) => "server:" + server.id === state.page);
 }
 
 // 全局事件委托保持表格刷新后的按钮可用，表单在后台状态轮询时保持用户输入。
@@ -643,7 +656,8 @@ document.addEventListener("click", async (event) => {
     if (action === "toggle-history") {
       if (state.showHistory.has(server.id)) state.showHistory.delete(server.id);
       else state.showHistory.add(server.id);
-      return render();
+      state.viewGeneration++;
+      return await refresh();
     }
     if (action === "training-log" || action === "ai-explain") {
       const card = server.snapshot.cards.find((item) => item.key === target.dataset.task);
@@ -657,7 +671,7 @@ document.addEventListener("click", async (event) => {
     }
     if (action === "open-server") {
       state.temporaryServers.add(state.editingServer);
-      return navigate(state.editingServer);
+      return navigate("server:" + state.editingServer);
     }
     if (action === "network-refresh") return await refreshNetwork();
     if (action === "usage-refresh") return await renderSettingsContent();
