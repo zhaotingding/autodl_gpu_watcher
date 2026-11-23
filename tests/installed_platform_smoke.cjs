@@ -22,10 +22,12 @@ async function run() {
       return
     }
     let value
-    if (pathname === '/api/v2/machine/list') value = { code: 'Success', data: { list: [{ machine_name: 'autodl-999-1', gpu: { idle: 1, total: 2 } }] } }
+    if (pathname === '/api/v2/machine/list') value = { code: 'Success', data: { list: ['autodl-998-1', 'autodl-999-1']
+      .map(machine_name => ({ machine_name, gpu: { idle: 1, total: 2 } })) } }
     else if (pathname === '/api/v2/instance/list') value = { code: 'Success', data: { list: [], result_total: 0 } }
-    else if (pathname === '/telemetry') value = { items: [{ host: 'gpu-999', host_status: 'online', gpu_index: 0,
-      name: 'fixture-gpu', util_gpu: 67, mem_used_mb: 8192, mem_total_mb: 32768, received_at: new Date().toISOString() }] }
+    else if (pathname === '/telemetry') value = { items: ['gpu-998', 'gpu-999'].map((host, index) => ({
+      host, host_status: 'online', gpu_index: 0, name: 'fixture-gpu', util_gpu: index ? 67 : 21,
+      mem_used_mb: 8192, mem_total_mb: 32768, received_at: new Date().toISOString() })) }
     else { response.writeHead(404).end(); return }
     response.writeHead(200, { 'Content-Type': 'application/json' })
     response.end(JSON.stringify(value))
@@ -51,9 +53,25 @@ async function run() {
       return !snapshot.worker.running && snapshot.platform.hosts[0]?.rows.length ? snapshot : null
     }, '随包平台发现未产生GPU数据', 90000)
     assert.equal(result.session.status, 'valid')
-    assert.equal(result.platform.hosts[0].entry, 'autodl-999-1')
-    assert.equal(result.platform.hosts[0].rows[0].util_pct, 67)
-    assert.equal(result.platform.hosts[0].rows[0].memory_pct, 25)
+    const host = result.platform.hosts.find(item => item.entry === 'autodl-999-1')
+    assert.equal(host.rows[0].util_pct, 67)
+    assert.equal(host.rows[0].memory_pct, 25)
+    const requestCount = requests.length
+    const countRows = () => application.evaluate("document.querySelectorAll('.gpu-link').length")
+    await support.wait(async () => await countRows() === 2, '两台服务器的 GPU 0 未显示')
+    await application.evaluate("document.querySelector('#filter-host').value='autodl-999-1';document.querySelector('#filter-host').dispatchEvent(new Event('change',{bubbles:true}))")
+    await support.wait(async () => await countRows() === 1, '主机筛选未生效')
+    await application.evaluate("document.querySelector('#filter-gpu').value='0';document.querySelector('#filter-gpu').dispatchEvent(new Event('change',{bubbles:true}))")
+    await support.wait(() => application.evaluate("!state.refreshing && document.querySelector('#filter-gpu').value==='0'"), 'GPU 0 筛选未保留')
+    await application.evaluate("document.querySelector('.gpu-link').click()")
+    assert.equal(await application.evaluate("document.querySelector('#dialog-title').textContent"), 'autodl-999-1 · GPU #0')
+    assert.match(await application.evaluate("document.querySelector('#dialog-content').innerText"), /67%/)
+    await application.evaluate("document.querySelector('#dialog-close').click();document.querySelector('#logs-nav').click()")
+    await support.wait(() => application.evaluate("!!document.querySelector('.full-logs')"), '独立日志页面未打开')
+    await application.evaluate("document.querySelector('[data-page=platform]').click()")
+    await support.wait(() => application.evaluate("document.querySelector('#filter-host')?.value==='autodl-999-1' && document.querySelector('#filter-gpu')?.value==='0'"), '返回后筛选丢失')
+    assert.equal(await countRows(), 1)
+    assert.equal(requests.length, requestCount, '查看详情或日志触发了额外业务采集')
     assert.equal(result.servers[0].status.active, false)
     assert.ok(requests.some(value => value.startsWith('GET /telemetry')))
     await application.close()

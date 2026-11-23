@@ -14,6 +14,17 @@ const state = {
   networkView: "current",
   networkAutomatic: true,
   refreshing: false,
+  refreshQueued: false,
+  viewGeneration: 0,
+  loadedView: "",
+  hostFilter: "",
+  gpuFilter: "",
+  resourcePage: 1,
+  pageSize: 24,
+  showRecent: true,
+  logCursor: 0,
+  logLines: [],
+  jumpToLatest: false,
   renderingKey: "",
   navigationKey: "",
   aiSettings: null,
@@ -157,12 +168,29 @@ function applyTheme(theme) {
   api.invoke("desktop.theme", { theme: choice }).catch(() => {});
 }
 
+function viewParams() {
+  if (state.page === "platform") return { view: "platform", show_log: state.showRecent, log_after: state.logCursor,
+    filters: { entry: state.hostFilter, gpu_index: state.gpuFilter === "" ? null : Number(state.gpuFilter),
+      page: state.resourcePage, page_size: state.pageSize } };
+  if (state.page === "settings") return { view: "settings", section: state.settingsTab };
+  if (state.page === "logs") return { view: "logs", log_after: state.logCursor };
+  if (state.page === "network") return { view: "network" };
+  return { view: "server", server_id: state.page };
+}
+
 function navigate(page) {
+  state.viewGeneration += 1;
+  state.logCursor = 0;
+  state.logLines = [];
+  state.jumpToLatest = true;
   state.page = page;
+  state.loadedView = "";
   state.renderingKey = "";
   state.navigationKey = "";
   $("#page").scrollTop = 0;
-  render();
+  $("#page").innerHTML = empty("正在读取页面");
+  if (state.snapshot) renderNavigation(state.snapshot);
+  void refresh();
   if (page === "network") refreshNetwork();
 }
 
@@ -178,6 +206,7 @@ function renderNavigation(snapshot) {
     ${!servers.length ? `<button type="button" class="nav-item" data-action="add-server">＋ 添加服务器</button>` : ""}`;
   $("#settings-nav").classList.toggle("active", state.page === "settings");
   $("#network-nav").classList.toggle("active", state.page === "network");
+  $("#logs-nav").classList.toggle("active", state.page === "logs");
 }
 
 function meter(value, blue = false) {
@@ -187,31 +216,47 @@ function meter(value, blue = false) {
 }
 
 function platformPage(snapshot) {
-  const hosts = snapshot.platform?.hosts || [];
-  const gpuCount = hosts.reduce((total, host) => total + (host.rows || []).length, 0);
-  const available = hosts.reduce((total, host) => total + Number(String(host.slots || "0/").split("/")[0] || 0), 0);
+  const platform = snapshot.platform;
+  const hosts = platform.hosts;
+  const entries = platform.entries;
+  const telemetry = platform.telemetry;
   const worker = snapshot.worker || {};
   const session = snapshot.session || {};
   const busy = Boolean(worker.running);
   const monitoring = busy && worker.job === "monitor";
   const statusClass = session.status === "valid" ? "success" : session.status === "invalid" ? "error" : "warning";
   const selectedEntry = state.monitorEntry || snapshot.preferences?.entry;
-  const choices = hosts.map((host) => `<option value="${escapeHtml(host.entry)}" ${selectedEntry === host.entry ? "selected" : ""}>${escapeHtml(host.entry)}</option>`).join("");
+  const choices = entries.map((entry) => `<option value="${escapeHtml(entry)}" ${selectedEntry === entry ? "selected" : ""}>${escapeHtml(entry)}</option>`).join("");
+  const filterHosts = entries.map(entry => [entry, entry]);
+  const filterCards = platform.indices.map(index => [String(index), "GPU #" + index]);
+  // 如果刷新时主机或某张卡暂时消失，保留原筛选，用户能看到该对象暂无记录。
+  if (state.hostFilter && !entries.includes(state.hostFilter)) filterHosts.push([state.hostFilter, state.hostFilter + "（本轮未返回）"]);
+  if (state.gpuFilter !== "" && !platform.indices.includes(Number(state.gpuFilter))) filterCards.push([state.gpuFilter, "GPU #" + state.gpuFilter + "（本轮未返回）"]);
   return `<div class="toolbar">
-      ${button("monitor-start", "开始 GPU 监控", `class="primary" ${busy || !hosts.length ? "disabled" : ""}`)}
+      ${button("monitor-start", "开始 GPU 监控", `class="primary" ${busy || !entries.length ? "disabled" : ""}`)}
       ${button("monitor-stop", "停止监控", monitoring ? "" : "disabled")}
       <select id="monitor-entry" aria-label="监控入口">${choices || '<option value="">选择入口</option>'}</select>
       <span class="spacer"></span>${button("platform-refresh", "刷新服务器", busy ? "disabled" : "")}
       ${button("login-start", "登录 / 更新会话", busy ? "disabled" : "")}
       ${worker.job === "login" && busy ? button("login-finish", "完成登录并关闭窗口", 'class="primary"') : ""}
     </div>
-    <div class="inline-status ${statusClass}"><span class="signal"></span>${escapeHtml(session.message || "AutoDL 尚未配置，可先添加 SSH 服务器")}${session.checked_at ? `<span class="subtle">· ${clock(session.checked_at)}</span>` : ""}</div>
-    <div class="summary-grid top-gap"><div class="summary-cell"><div class="summary-label">账号可见服务器</div><div class="summary-value">${hosts.length}<small>个入口</small></div></div><div class="summary-cell"><div class="summary-label">已取得 GPU 数据</div><div class="summary-value">${gpuCount}<small>张</small></div></div><div class="summary-cell"><div class="summary-label">平台空闲算力</div><div class="summary-value">${available}<small>个配额</small></div></div></div>
+    <div class="inline-status ${statusClass}"><span class="signal"></span>平台会话 · ${escapeHtml(session.message || "AutoDL 尚未配置，可先添加 SSH 服务器")}${session.checked_at ? `<span class="subtle">· ${clock(session.checked_at)}</span>` : ""}</div>
+    <div class="summary-grid top-gap"><div class="summary-cell"><div class="summary-label">账号可见服务器</div><div class="summary-value">${entries.length}<small>个入口</small></div></div><div class="summary-cell"><div class="summary-label">已取得 GPU 数据</div><div class="summary-value">${platform.gpu_count}<small>张</small></div></div><div class="summary-cell"><div class="summary-label">平台空闲算力</div><div class="summary-value">${platform.available}<small>个配额</small></div></div></div>
     <section class="panel"><div class="panel-header"><h2>服务器资源</h2><span class="subtle">${monitoring ? `采样间隔 ${escapeHtml(snapshot.preferences?.poll || "—")} 秒` : "平台与 GPU 同启停"}</span></div>
+    <div class="resource-filters toolbar">${select("filter-host", "主机", [["", "全部主机"], ...filterHosts], state.hostFilter)}${select("filter-gpu", "显卡", [["", "全部显卡"], ...filterCards], state.gpuFilter)}<span class="spacer"></span><span class="subtle ${telemetry.error ? "warning-text" : ""}">Telemetry · ${escapeHtml(telemetry.error || (telemetry.collected_at ? "最近成功 " + clock(telemetry.collected_at) : "等待采样"))}</span></div>
     <div class="table-scroll resource-table"><table><thead><tr><th>服务器 / GPU</th><th>空闲 / 总数</th><th>显存占用</th><th>GPU 利用率</th><th>显存 / GiB</th><th>数据时间</th><th>采样状态</th></tr></thead><tbody>
-    ${hosts.map((host) => `<tr class="server-row"><td>${escapeHtml(host.entry)}</td><td>${escapeHtml(host.slots)}</td><td colspan="4"></td><td>${escapeHtml(host.state || "等待采样")}</td></tr>${(host.rows || []).map((gpu) => `<tr><td class="gpu-name">GPU #${escapeHtml(gpu.gpu_index)}</td><td></td><td>${meter(gpu.memory_pct)}</td><td>${meter(gpu.util_pct, true)}</td><td>${gpu.used_mb == null ? "—" : `${number(gpu.used_mb / 1024, 1)} / ${number(gpu.total_mb / 1024, 1)}`}</td><td>${clock(gpu.observed_at)}</td><td class="${gpu.state === "正常" ? "" : "warning-text"}">${escapeHtml(gpu.state)}${gpu.physical ? " · 物理机" : ""}</td></tr>`).join("")}`).join("")}
-    </tbody></table>${!hosts.length ? empty("等待平台资源", "完成 AutoDL 登录后刷新服务器，或在设置中配置自己的 GPU 采集站。") : ""}</div></section>
-    <section class="panel"><div class="panel-header"><h2>实时监控</h2><span class="subtle">${escapeHtml(worker.status || (monitoring ? "正在采样" : "尚未运行"))}</span></div><div class="terminal" id="realtime-output" aria-label="实时监控输出">${(snapshot.logs || []).map((line) => `<div class="log-line ${escapeHtml(line.level || "")}">${escapeHtml(line.text ?? line)}</div>`).join("") || '<span class="subtle">开始监控后，这里显示每轮采样与占用信息。</span>'}</div></section>`;
+    ${hosts.map((host) => `<tr class="server-row"><td>${escapeHtml(host.entry)}</td><td>${escapeHtml(host.slots)}</td><td colspan="4"></td><td>${escapeHtml(host.state || "等待采样")}</td></tr>${(host.rows || []).map((gpu) => `<tr><td class="gpu-name"><button class="gpu-link" type="button" data-action="gpu-detail" data-host="${escapeHtml(host.entry)}" data-gpu="${escapeHtml(gpu.gpu_index)}" aria-label="${escapeHtml(host.entry)} GPU #${escapeHtml(gpu.gpu_index)} 详情">GPU #${escapeHtml(gpu.gpu_index)}</button></td><td></td><td>${meter(gpu.memory_pct)}</td><td>${meter(gpu.util_pct, true)}</td><td>${gpu.used_mb == null ? "—" : `${number(gpu.used_mb / 1024, 1)} / ${number(gpu.total_mb / 1024, 1)}`}</td><td>${clock(gpu.observed_at)}</td><td class="${gpu.state === "正常" ? "" : "warning-text"}">${escapeHtml(gpu.state)}${gpu.physical ? " · 物理机" : ""}</td></tr>`).join("")}`).join("")}
+    </tbody></table>${!hosts.length ? (entries.length ? empty("当前筛选没有匹配的资源") : empty("等待平台资源", "完成 AutoDL 登录后刷新服务器，或在设置中配置自己的 GPU 采集站。")) : ""}</div>
+    ${platform.pages > 1 ? `<div class="toolbar page-controls">${button("prev-resources", "上一页", platform.page === 1 ? "disabled" : "")}<span>第 ${platform.page} / ${platform.pages} 页</span>${button("next-resources", "下一页", platform.page === platform.pages ? "disabled" : "")}</div>` : ""}</section>
+    <section class="panel"><div class="panel-header"><h2>实时监控</h2><div class="actions-group">${button("toggle-recent", state.showRecent ? "收起" : "展开", `aria-expanded="${state.showRecent}"`)}${button("open-logs", "全部日志")}</div></div>${state.showRecent ? logOutput() : ""}</section>`;
+}
+
+function logOutput() {
+  return `<div class="terminal" id="realtime-output" aria-label="实时监控输出">${state.logLines.map(line => `<div class="log-line ${escapeHtml(line.level)}" data-seq="${line.seq}">${escapeHtml(line.text)}</div>`).join("") || empty("等待监控输出")}</div>`;
+}
+
+function logsPage() {
+  return `<section class="panel full-logs"><div class="panel-header"><h2>本次运行</h2>${button("latest-logs", "查看最新")}</div>${logOutput()}</section>`;
 }
 
 function metrics(summary) {
@@ -234,9 +279,15 @@ function trainingPage(server) {
     return (gpuProcesses.length ? gpuProcesses : [{}]).map((process) => `<tr><td>${snapshot.container ? "容器" : "GPU"} #${escapeHtml(gpu.index)}</td><td>${number(gpu.memory_used / 1024, 2)} / ${number(gpu.memory_total / 1024, 2)}</td><td>${meter(gpu.util, true)}</td><td>${number(gpu.temperature)}°C</td><td>${escapeHtml(process.user || "—")}</td><td>${escapeHtml(process.pid || "—")}</td><td>${process.memory_used == null ? "—" : number(process.memory_used / 1024, 2)}</td><td>${escapeHtml(process.process || "未读到 GPU 进程")}${process.config ? ` [${escapeHtml(process.config)}]` : ""}</td><td>${dateTime(process.started_at)}</td><td title="截至最近存活采样">${elapsed(process.started_at, snapshot.observed_at)}</td></tr>`);
   }).join("");
   const warning = snapshot?.error || (status.closing ? "正在回收本程序的 SSH 连接" : !status.active && snapshot ? "采集已停止，显示最近结果" : "");
+  const ssh = !status.active ? "SSH 监控已停止" : status.failures ? "SSH 采集失败" :
+    status.last_sample_at ? "SSH 最近成功采样 " + clock(status.last_sample_at) : "SSH 等待首次采样";
+  const live = cards.filter(card => card.alive && !card.history);
+  const known = live.filter(card => card.progress?.phase && card.progress.phase !== "unknown").length;
   return `<div class="toolbar">${button("training-start", "开始训练监控", `class="primary" ${status.active || status.busy || status.closing ? "disabled" : ""}`)}${button("training-stop", "停止", status.active ? "" : "disabled")}
     <label>采样间隔 <input id="training-interval" type="number" min="1" value="${escapeHtml(status.interval || 60)}" aria-label="训练采样间隔"> 秒</label><span class="spacer"></span>${button("server-settings", "连接设置")}${!server.pinned ? button("hide-server", "收起页面") : ""}</div>
-    <div class="inline-status training-status ${warning ? "warning" : status.active ? "success" : ""}"><span class="signal"></span>${escapeHtml(warning || (status.active ? `SSH 用户 ${snapshot?.user || "待确认"} · 最近采集 ${clock(snapshot?.received_at)}` : "尚未开始训练监控"))}<span class="subtle">· 采集 ${status.samples || 0} 次 / 连接尝试 ${status.attempts || 0} 次${status.pending ? " · 新连接下次启动生效" : ""}</span></div>
+    <div class="inline-status training-status ${warning ? "warning" : status.active && status.last_sample_at ? "success" : ""}"><span class="signal"></span>${escapeHtml(ssh)}${snapshot?.user ? " · " + escapeHtml(snapshot.user) : ""}<span class="subtle">· 采集 ${status.samples || 0} 次 / 连接尝试 ${status.attempts || 0} 次${status.pending ? " · 新连接下次启动生效" : ""}</span></div>
+    ${warning ? `<p class="warning-text">${escapeHtml(warning)}</p>` : ""}
+    <p class="training-evidence">训练进度 · ${!status.last_sample_at ? "等待采样证据" : `最近采样有 ${live.length} 个存活任务，${known} 个已识别阶段`}</p>
     <section class="panel"><div class="panel-header"><h2>GPU 与进程</h2><span class="subtle">${snapshot?.container ? "容器编号与平台 GPU 编号独立" : "整卡与进程显存分列"}</span></div><div class="table-scroll training-output" aria-label="SSH监控面板"><table><thead><tr><th>GPU</th><th>整卡显存 / GiB</th><th>利用率</th><th>温度</th><th>用户</th><th>PID</th><th>进程 / GiB</th><th>进程 / 配置</th><th>进程开始</th><th>已运行</th></tr></thead><tbody>${gpuRows}</tbody></table>${!gpuRows ? empty(snapshot?.gpu_error || "等待 SSH 采样", snapshot ? "采集器未返回可用 GPU 信息，训练进程状态见下方。" : "从 SSH 读取 GPU、本人进程和训练日志。") : ""}</div></section>
     ${history ? button("toggle-history", `${state.showHistory.has(server.id) ? "收起" : "查看"}历史运行（${history}）`, 'class="quiet history-toggle"') : ""}
     <div class="training-cards">${visible.map((card) => taskCard(card, server)).join("") || `<section class="panel">${empty(snapshot ? "无匹配训练进程" : "等待训练采集", `范围 ${server.project || "当前 SSH 用户"} · 脚本 ${server.scripts}`)}</section>`}</div>`;
@@ -346,13 +397,13 @@ function endpoint(address, port) {
 
 function render() {
   const snapshot = state.snapshot;
-  if (!snapshot) return;
+  if (!snapshot || state.loadedView !== state.page) return;
   renderNavigation(snapshot);
   $("#version").textContent = `v${snapshot.app?.version || snapshot.version || ""}`;
   $("#backend-status").textContent = "Python 后台已就绪";
   $("#global-status").textContent = state.desktopMessage || snapshot.worker?.status || "后台就绪";
   const selected = (snapshot.servers || []).find((server) => server.id === state.page);
-  const titles = { platform: "AutoDL 平台算力", settings: "全局设置", network: "网络连接详情" };
+  const titles = { platform: "AutoDL 平台算力", logs: "监控日志", settings: "全局设置", network: "网络连接详情" };
   $("#page-title").textContent = titles[state.page] || selected?.name || "服务器";
   $("#eyebrow").textContent = selected ? "SSH 训练监控" : state.page === "settings" ? "配置与偏好" : "资源与训练";
   if (state.page === "settings") {
@@ -363,21 +414,27 @@ function render() {
     }
     return;
   }
-  const key = JSON.stringify(state.page === "platform" ? [state.page, snapshot.platform, snapshot.logs, snapshot.worker, snapshot.session]
+  const key = JSON.stringify(state.page === "platform" ? [state.page, snapshot.platform, state.showRecent, state.logCursor, snapshot.worker, snapshot.session, snapshot.preferences]
+    : state.page === "logs" ? [state.page, state.logCursor]
     : state.page === "network" ? [state.page, state.network, state.networkView, state.networkFilter, state.networkAutomatic]
       : [state.page, selected, state.showHistory.has(state.page)]);
   if (state.renderingKey === key) return;
   state.renderingKey = key;
   const current = $("#realtime-output");
-  const followLog = !current || current.scrollTop + current.clientHeight >= current.scrollHeight - 30;
+  const followLog = state.jumpToLatest || !current || current.scrollTop + current.clientHeight >= current.scrollHeight - 30;
   const logPosition = current?.scrollTop || 0;
+  const resourceScroll = $(".resource-table")?.scrollTop || 0;
+  const focusedId = document.activeElement?.id;
   const intervalValue = $("#training-interval")?.value;
   const filterFocused = document.activeElement?.id === "network-filter";
   const selection = filterFocused ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
-  $("#page").innerHTML = state.page === "platform" ? platformPage(snapshot) : state.page === "network" ? renderNetwork()
+  $("#page").innerHTML = state.page === "platform" ? platformPage(snapshot) : state.page === "logs" ? logsPage() : state.page === "network" ? renderNetwork()
     : selected ? trainingPage(selected) : empty("服务器已移除", "在全局设置中添加连接。");
   const output = $("#realtime-output");
   if (output) output.scrollTop = followLog ? output.scrollHeight : logPosition;
+  state.jumpToLatest = false;
+  if ($(".resource-table")) $(".resource-table").scrollTop = resourceScroll;
+  if (["filter-host", "filter-gpu", "monitor-entry"].includes(focusedId)) document.getElementById(focusedId)?.focus({preventScroll:true});
   if (intervalValue != null && $("#training-interval")) $("#training-interval").value = intervalValue;
   if (filterFocused) {
     $("#network-filter").focus();
@@ -386,10 +443,21 @@ function render() {
 }
 
 async function refresh() {
-  if (state.refreshing || state.desktopClosing) return;
+  if (state.desktopClosing) return;
+  if (state.refreshing) { state.refreshQueued = true; return; }
+  const generation = state.viewGeneration;
+  const params = viewParams();
   state.refreshing = true;
   try {
-    const snapshot = await api.invoke("snapshot");
+    const snapshot = await api.invoke("snapshot", params);
+    if (generation !== state.viewGeneration) return;
+    state.loadedView = state.page;
+    if (snapshot.platform) state.resourcePage = snapshot.platform.page;
+    if (snapshot.log_batch) {
+      const batch = snapshot.log_batch;
+      state.logLines = (batch.reset ? batch.lines : state.logLines.concat(batch.lines)).slice(-batch.limit);
+      state.logCursor = batch.cursor;
+    }
     const oldTheme = state.snapshot?.theme;
     state.snapshot = snapshot;
     if (snapshot.theme !== oldTheme) applyTheme(snapshot.theme);
@@ -399,11 +467,13 @@ async function refresh() {
       await showBasicSetup();
     }
   } catch (error) {
+    if (generation !== state.viewGeneration) return;
     $("#backend-status").textContent = "后台连接异常";
     $("#global-status").textContent = error.message || String(error);
-    if (!state.snapshot) $("#page").innerHTML = empty("后台连接失败", error.message || String(error));
+    if (!state.snapshot || state.loadedView !== state.page) $("#page").innerHTML = empty("页面读取失败", error.message || String(error));
   } finally {
     state.refreshing = false;
+    if (state.refreshQueued) { state.refreshQueued = false; void refresh(); }
   }
 }
 
@@ -484,8 +554,7 @@ document.addEventListener("click", async (event) => {
     if (target.dataset.page) return navigate(target.dataset.page);
     if (target.dataset.settings) {
       state.settingsTab = target.dataset.settings;
-      state.renderingKey = "";
-      return render();
+      return navigate("settings");
     }
     if (target.dataset.editServer) {
       state.editingServer = target.dataset.editServer;
@@ -497,6 +566,20 @@ document.addEventListener("click", async (event) => {
       return openDialog("连接详情", `<pre class="detail-pre">${escapeHtml(details.filter(Boolean).join("\n"))}</pre>`);
     }
     const action = target.dataset.action;
+    if (action === "open-logs") return navigate("logs");
+    if (action === "latest-logs") { state.jumpToLatest = true; state.renderingKey = ""; return await refresh(); }
+    if (action === "toggle-recent") { state.showRecent = !state.showRecent; state.logCursor = 0; state.viewGeneration++; return await refresh(); }
+    if (action === "prev-resources" || action === "next-resources") {
+      state.resourcePage += action === "prev-resources" ? -1 : 1;
+      state.viewGeneration++; return await refresh();
+    }
+    if (action === "gpu-detail") {
+      const host = state.snapshot.platform.hosts.find(item => item.entry === target.dataset.host);
+      const gpu = host?.rows.find(item => String(item.gpu_index) === target.dataset.gpu);
+      if (!gpu) return;
+      const values = [["显存占用", gpu.used_mb == null ? "—" : number(gpu.used_mb / 1024, 2) + " / " + number(gpu.total_mb / 1024, 2) + " GiB"], ["GPU 利用率", gpu.util_pct == null ? "—" : number(gpu.util_pct) + "%"], ["采样时间", dateTime(gpu.observed_at)], ["采样状态", gpu.state], ["来源", gpu.physical ? "物理主机 Telemetry" : "入口 Telemetry"]];
+      return openDialog(host.entry + " · GPU #" + gpu.gpu_index, `<dl class="gpu-details">${values.map(([name, value]) => `<dt>${name}</dt><dd>${escapeHtml(value)}</dd>`).join("")}</dl>`);
+    }
     if (action === "setup-skip") return await finishSetup(false);
     if (action === "update-check") return await checkUpdates();
     if (action === "update-install") return await requestUpdate();
@@ -622,6 +705,11 @@ document.addEventListener("change", async (event) => {
   const form = event.target.closest("form");
   const autoPin = event.target.id === "server-pinned" && state.snapshot.servers.some(server => server.id === state.editingServer);
   if (form && !autoPin && !["theme-choice", "setup-theme"].includes(event.target.id)) state.dirtyForms.add(form);
+  if (event.target.id === "filter-host" || event.target.id === "filter-gpu") {
+    if (event.target.id === "filter-host") state.hostFilter = event.target.value;
+    else state.gpuFilter = event.target.value;
+    state.resourcePage = 1; state.viewGeneration++; return await refresh();
+  }
   if (event.target.id === "monitor-entry") state.monitorEntry = event.target.value;
   if (event.target.id === "network-view") {
     state.networkView = event.target.value;
@@ -685,6 +773,7 @@ for (const trigger of document.querySelectorAll(".titlebar-menu")) {
 }
 $("#settings-nav").addEventListener("click", () => navigate("settings"));
 $("#network-nav").addEventListener("click", () => navigate("network"));
+$("#logs-nav").addEventListener("click", () => navigate("logs"));
 $("#dialog-close").addEventListener("click", () => $("#detail-dialog").close());
 $("#detail-dialog").addEventListener("close", () => { state.dialogGeneration += 1; });
 $("#setup-dialog").addEventListener("cancel", (event) => { event.preventDefault(); void finishSetup(false).catch(() => {}); });
@@ -712,7 +801,7 @@ if (!api) {
     if (name === "update") updateStatus(event.data);
     if (name === "check-update") checkUpdates().catch(() => {});
     if (name === "request-update") requestUpdate().catch(() => {});
-    if (name === "navigate" && ["platform", "network", "settings"].includes(event.data?.page)) {
+    if (name === "navigate" && ["platform", "network", "logs", "settings"].includes(event.data?.page)) {
       navigate(event.data.page);
     }
     if (name === "toggle-theme") $("#theme-toggle").click();

@@ -9,6 +9,7 @@ description: 维护本项目默认 Electron 页面、主进程与 preload、Pyth
 
 1. 先确定当前是源码／轻量EXE、安装版还是`--legacy-tk`。定位`desktop/main.cjs`、`preload.cjs`、`renderer.js`与`desktop_backend.py`。源码将所选Conda解释器传给后台；安装版运行随包`autodl-backend.exe`，目录与更新读[Windows交付](../autodl-windows-build/SKILL.md)。
 2. 渲染层负责展示交互，主进程负责窗口及受控系统操作，Python后台复用TrainingService、AIService和既有worker。普通快照刷新只读内存，平台／SSH采样仍由业务服务按间隔调度；网络页本机读表有独立入口。
+   2026-11-23 起桌面按可见页面请求快照，平台在同一采样上先按入口／GPU 编号筛选再分页，训练页仅传选中服务器的卡片，原日志走显式详情入口。日志按序号增量读取。覆盖重复 GPU 编号、筛选返回和切页期间的旧响应，使用 `test_desktop_backend.py` 和 `installed_platform_smoke.cjs`。
 3. 标准输入输出使用JSONL业务消息，普通打印进入诊断流。进程身份、退出等待和错误反馈由实际父子关系管理；不能按Python／SSH名称全机终止。窗口退出沿用业务收尾，不能把关窗当成远端训练已停或AI已免计费。
 4. 保留contextIsolation、sandbox、CSP及业务方法白名单。preload不暴露Node、任意命令或文件接口；日志作为文本展示，文件导入使用实际原生选择结果授权范围。
 5. 个人资料沿用当前资料根下的`.ui/`、`runtime/`、`config.local.yaml`与Windows凭据；密钥不返回界面快照，保存设置不覆盖未知键。主题问题读[主题技能](../autodl-ui-theme/SKILL.md)；AI发送与真实电源操作保留各自确认语义。

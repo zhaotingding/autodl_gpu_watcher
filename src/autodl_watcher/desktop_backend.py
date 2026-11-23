@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, is_dataclass, replace
 from datetime import datetime
 from io import BytesIO
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ from .ai_service import AIService
 from .cli import normalize_host, positive_seconds
 from .config import load_config, validate_telemetry_endpoint
 from .exe_icon import launcher_target
-from .gpu_resources import resource_rows, server_state
+from .gpu_resources import platform_overview, resource_rows, server_state
 from .launcher import check_environment, child_environment, installed_runtime, project_python, worker_command
 from .network_activity import NETWORK_PREFIX, set_observer
 from .network_monitor import NetworkMonitor
@@ -91,6 +92,7 @@ class DesktopBackend:
         self.network = NetworkMonitor(root_pid=int(desktop_pid) if desktop_pid else os.getpid())
         self._previous_observer = set_observer(self.network.add_observation)
         self.logs = deque(maxlen=2000)
+        self.log_sequence = 0
         self.session = dict(status="unknown", message="会话尚未核验", checked_at="")
         self.hosts = []
         self.gpu_snapshot = dict(samples=[], error="尚未采样")
@@ -136,7 +138,8 @@ class DesktopBackend:
     def _append(self, text, level="normal"):
         with self._lock:
             for line in str(text).strip().splitlines():
-                self.logs.append({"text": line, "level": level})
+                self.log_sequence += 1
+                self.logs.append({"seq": self.log_sequence, "text": line, "level": level})
 
     @staticmethod
     def _worker_command(task, *args):
@@ -151,6 +154,7 @@ class DesktopBackend:
         self.process, self.job = process, task
         self.session = dict(status="checking", message="等待人工登录后核验" if task == "login" else "正在核验平台接口", checked_at="")
         self.status = {"login": "请在专用Edge完成登录，再完成登录同步", "monitor": "监控已启动，等待首次采集", "discover": "正在刷新服务器"}[task]
+        self._append(self.status, "pending")
         threading.Thread(target=self._read_worker, args=(process, task), name="desktop-worker-output", daemon=True).start()
 
     def _read_worker(self, process, task):
@@ -240,22 +244,60 @@ class DesktopBackend:
                 message += "\nEXE图标同步记录无法读取，请检查目录图标"
         return {"path": str(path), "message": message}
 
-    def snapshot(self):
+    def _log_batch(self, after, limit):
+        if type(after) is not int or after < 0:
+            raise ValueError("日志游标无效")
+        count = min(len(self.logs), limit)
+        reset = after == 0 or not self.log_sequence - count <= after <= self.log_sequence
+        take = count if reset else self.log_sequence - after
+        lines = list(islice(reversed(self.logs), take))
+        return {"cursor": self.log_sequence, "reset": reset, "lines": lines[::-1], "limit": limit}
+
+    def snapshot(self, view=None, server_id=None, section=None, filters=None, log_after=0, show_log=True):
+        """桌面按当前页选取已有采样；不带参数的调用保留旧版完整快照契约。"""
+        if view not in {None, "shell", "platform", "server", "settings", "logs", "network"}:
+            raise ValueError("未知的桌面视图")
         with self._lock:
-            hosts = []
-            for item in self.hosts:
-                rows = resource_rows(item["entry"], self.gpu_snapshot, self.config.monitor.stale_after_seconds)
-                hosts.append(dict(item, rows=rows, state=server_state(item["entry"], self.gpu_snapshot,
-                    self.config.monitor.stale_after_seconds, rows=rows)))
-            servers = [dict(asdict(server), status=self.training.status(server.id), snapshot=self.training.snapshot(server.id))
-                       for server in self.servers]
-            preferences = self._public_preferences()
-            choice = (preferences.get("ui") or {}).get("theme", "dark")
-            return {"app": {"name": "Auto算力与训练调度", "version": __version__, "python": project_python(), "root": str(self.root)},
-                "theme": choice if choice in {"dark", "light"} else "dark", "preferences": preferences,
-                "session": dict(self.session), "platform": {"hosts": hosts, "gpu_snapshot": self.gpu_snapshot},
+            choice = (self.preferences.get("ui") or {}).get("theme", "dark")
+            state = {"app": {"name": "Auto算力与训练调度", "version": __version__, "python": project_python(), "root": str(self.root)},
+                "theme": choice if choice in {"dark", "light"} else "dark", "session": dict(self.session),
                 "worker": {"job": self.job, "running": self.process is not None, "status": self.status},
-                "servers": servers, "logs": list(self.logs), "ai": self._ai_settings(), "icon": self._icon_settings(), "closing": self.closing}
+                "servers": [], "closing": self.closing}
+            for server in self.servers:
+                status = self.training.status(server.id)
+                selected = view == "server" and server.id == server_id
+                item = (asdict(server) if view in {None, "settings"} or selected else
+                        {"id": server.id, "name": server.name, "pinned": server.pinned})
+                item["status"] = status if selected or view is None else {"active": status["active"]}
+                if selected or view is None:
+                    sample = self.training.snapshot(server.id)
+                    if selected and sample:
+                        # 原日志仅在打开详情时从同一张任务卡取回，轮询不复制探针原文。
+                        sample = {k: v for k, v in sample.items() if k not in {"tasks", "cards"}} | {
+                            "cards": [{k: v for k, v in card.items() if k != "details"} for card in sample.get("cards", ())]}
+                    item["snapshot"] = sample
+                state["servers"].append(item)
+            if view is None:
+                hosts = []
+                for item in self.hosts:
+                    rows = resource_rows(item["entry"], self.gpu_snapshot, self.config.monitor.stale_after_seconds)
+                    hosts.append(dict(item, rows=rows, state=server_state(item["entry"], self.gpu_snapshot,
+                        self.config.monitor.stale_after_seconds, rows=rows)))
+                state.update(platform={"hosts": hosts, "gpu_snapshot": self.gpu_snapshot},
+                             logs=list(self.logs), ai=self._ai_settings())
+            if view == "platform":
+                state["platform"] = platform_overview(self.hosts, self.gpu_snapshot, self.config.monitor.stale_after_seconds,
+                                                      **(filters or {}))
+                state["preferences"] = {key: self.preferences[key] for key in ("entry", "poll", "user", "live", "convert_no_gpu")}
+                if self.debug:
+                    state["preferences"].update(live=False, convert_no_gpu=False)
+            if view == "logs" or view == "platform" and show_log:
+                state["log_batch"] = self._log_batch(log_after, self.logs.maxlen if view == "logs" else 30)
+            if view is None or view == "settings" and section == "monitor":
+                state["preferences"] = self._public_preferences()
+            if view in {None, "shell"} or view == "settings" and section == "icon":
+                state["icon"] = self._icon_settings()
+            return state
 
     def save_preferences(self, values):
         with self._lock:
@@ -410,7 +452,7 @@ class DesktopBackend:
         if not isinstance(params, dict):
             raise ValueError("操作参数须为对象")
         if method == "snapshot":
-            return self.snapshot()
+            return self.snapshot(**params)
         if method == "preferences.save":
             return self.save_preferences(params.get("preferences", params))
         if method in {"servers.save", "servers.upsert"}:

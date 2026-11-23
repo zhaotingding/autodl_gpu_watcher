@@ -71,6 +71,7 @@ class TrainingService:
         connection = state["connection"]  # 计数由已复用的连接对象提供，不触发采集。
         return {name: state[name] for name in ("active", "pending", "busy", "interval", "generation")} | {
             "closing": self._closing(state), "samples": connection.samples, "attempts": connection.attempts,
+            "last_sample_at": state.get("last_sample_at"), "failures": state["failures"],
         }
 
     def stopping(self, server_id):
@@ -205,7 +206,7 @@ class TrainingService:
         if not error:
             state["snapshot"], state["tracker"] = result.snapshot, result.tracker
             if not result.reparse:
-                state.update(failures=0, due=time.monotonic() + state["interval"])
+                state.update(failures=0, last_sample_at=time.time(), due=time.monotonic() + state["interval"])
             if self.on_snapshot:
                 self.on_snapshot(server_id, state["snapshot"])
         else:

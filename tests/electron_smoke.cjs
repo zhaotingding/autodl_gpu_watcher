@@ -276,38 +276,42 @@ async function run() {
         state.refreshing = true
         state.networkAutomatic = false
         state.snapshot = structuredClone(state.snapshot)
-        state.snapshot.platform.hosts = [{entry:'autodl-demo-1 · 合成展示',slots:'1/2',state:'正常',rows:[
+        const host = {entry:'autodl-demo-1 · 合成展示',slots:'1/2',state:'正常',rows:[
           {gpu_index:0,memory_pct:72,util_pct:98,used_mb:23593,total_mb:32768,observed_at:new Date().toISOString(),state:'正常'},
-          {gpu_index:1,memory_pct:18,util_pct:12,used_mb:5898,total_mb:32768,observed_at:new Date().toISOString(),state:'正常'}]}]
+          {gpu_index:1,memory_pct:18,util_pct:12,used_mb:5898,total_mb:32768,observed_at:new Date().toISOString(),state:'正常'}]}
+        state.snapshot.platform = {hosts:[host], entries:[host.entry], indices:[0,1], gpu_count:2, available:1,
+          page:1,pages:1,matched:2,telemetry:{collected_at:new Date().toISOString()}}
+        state.snapshot.preferences ||= {}
         const server = state.snapshot.servers[0], now = Date.now()/1000
         server.name='隔离服务器 · 合成展示'
         server.pinned=true
-        server.status={active:true,busy:false,closing:false,interval:120,samples:18,attempts:1}
+        server.status={active:true,busy:false,closing:false,interval:120,samples:18,attempts:1,last_sample_at:now}
         server.snapshot={received_at:now,user:'fixture',gpus:[{index:0,memory_used:23593,memory_total:32768,util:98,temperature:66}],
           gpu_processes:[{gpu_index:0,pid:5120,user:'fixture',memory_used:22000,process:'experiment.py',config:'示例实验',started_at:now-7200}],
           cards:[{key:'fixture-task',name:'重构展示实验',pid:5120,user:'fixture',alive:true,level:'success',status:'正在训练',
             advanced_at:now-20,started_at:now-7200,last_alive_at:now,gpu_indices:[0],gpu_memory_mb:22000,tmux_session:'demo-session',
             rule_status:'专用规则已启用 · 合成展示',progress:{epoch:8,total_epochs:30,step:7200,total_steps:21600,
               train:{epoch:8,step:7200,metrics:{loss:.0834,auc:.9721}},tests:{validation:{epoch:7,step:6300,metrics:{auc:.9845,ce:.1548}}}}}]}
-        state.snapshot.logs=[{level:'success',text:'隔离视觉展示：GPU采样正常，数据为合成快照'},
+        state.logLines=[{level:'success',text:'隔离视觉展示：GPU采样正常，数据为合成快照'},
           {level:'normal',text:'SSH实际采集未启动，展示进程与训练卡片的排版'}]
         state.snapshot.theme='dark'
         applyTheme('dark')
-        navigate('platform')
+        window.showFixturePage = page => { state.page=state.loadedView=page; state.renderingKey=''; render() }
+        showFixturePage('platform')
       })()`)
       await capture('platform-dark.png')
       await evaluate("state.snapshot.theme='light'; applyTheme('light'); state.renderingKey=''; render()")
       await capture('platform-light.png')
       await evaluate("state.snapshot.theme='dark'; applyTheme('dark')")
-      await evaluate('navigate(state.snapshot.servers[0].id)')
+      await evaluate('showFixturePage(state.snapshot.servers[0].id)')
       await capture('training-dark.png')
       await evaluate("state.snapshot.theme='light'; applyTheme('light'); state.renderingKey=''; render()")
       await capture('training-light.png')
-      await evaluate("state.snapshot.theme='dark'; applyTheme('dark'); state.settingsTab='monitor'; navigate('settings')")
+      await evaluate("state.snapshot.theme='dark'; applyTheme('dark'); state.settingsTab='monitor'; showFixturePage('settings')")
       await capture('settings-dark.png')
       await evaluate("state.snapshot.theme='light'; applyTheme('light'); state.renderingKey=''; render()")
       await capture('settings-light.png')
-      await evaluate("state.snapshot.theme='dark'; applyTheme('dark'); navigate('network')")
+      await evaluate("state.snapshot.theme='dark'; applyTheme('dark'); showFixturePage('network'); refreshNetwork()")
       await wait(() => evaluate('!state.networkBusy'), '网络截图的只读快照未完成。')
       await capture('network-dark.png')
       await evaluate("state.snapshot.theme='light'; applyTheme('light'); state.renderingKey=''; render()")

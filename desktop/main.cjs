@@ -71,6 +71,7 @@ function popupMenu(name, position) {
     ],
     view: [
       { label: 'AutoDL 平台', click: () => navigate('platform') },
+      { label: '监控日志', click: () => navigate('logs') },
       { label: '网络连接详情', click: () => navigate('network') },
       { label: '切换深浅主题', click: () => emit('toggle-theme', {}) },
       { type: 'separator' },
@@ -242,7 +243,7 @@ async function restoreBackend() {
   shutdown = closing = false
   try {
     startBackend()
-    await backend('snapshot')
+    await backend('snapshot', { view: 'shell' })
     emit('close.cancelled', { message: '更新安装未启动，后台已恢复，可继续使用或重试。' })
   } catch (error) {
     emit('backend.error', { message: error.message })
@@ -358,7 +359,7 @@ if (!app.requestSingleInstanceLock()) {
     Menu.setApplicationMenu(null)
     app.setAppUserModelId('AutoDL.GPUWatcher')
     startBackend()
-    const state = desktopSnapshot(await backend('snapshot'))
+    const state = desktopSnapshot(await backend('snapshot', { view: 'shell' }))
     if (installed) profile.saveSelection()  // 资料选择只在后台成功启动后写一次，轮询快照不写磁盘。
     applicationVersion = state.app.version
     nativeTheme.themeSource = state.theme === 'light' ? 'light' : 'dark'

@@ -114,6 +114,48 @@ class DesktopBackendTest(unittest.TestCase):
         self.assertEqual(len(self.backend.logs), 2000)
         self.assertEqual(self.backend.logs[-1]["text"], "line 2099")
 
+    def test_scoped_platform_filters_before_paging_and_does_not_read_training_or_secrets(self):
+        entries = ("autodl-201-1", "autodl-203-1")
+        self.backend.save_server({"id": "ssh", "name": "项目", "ssh_alias": "demo"})
+        self.backend.accept_line(HOSTS_PREFIX + json.dumps([[entry, "1/2", None] for entry in entries]))
+        self.backend.accept_line(GPU_PREFIX + json.dumps({"samples": [
+            {"host": entry, "gpu_index": index, "util_pct": util, "memory_used_mb": 100,
+             "memory_total_mb": 1000, "observed_at": "2026-11-20T12:30:00"}
+            for entry, util in zip(entries, (13, 72)) for index in (0, 1)]}))
+        with patch.object(self.backend.training, "snapshot", side_effect=AssertionError), \
+             patch.object(self.backend, "_ai_settings", side_effect=AssertionError):
+            filters = {"gpu_index": 0, "page_size": 1, "page": 2}
+            result = self.backend.dispatch("snapshot", {"view": "platform", "filters": filters})["platform"]
+            self.assertEqual((result["pages"], result["matched"], result["entries"]), (2, 2, list(entries)))
+            host, = result["hosts"]
+            self.assertEqual((host["entry"], host["rows"][0]["util_pct"]), (entries[1], 72))
+            filters.update(entry=entries[1])
+            result = self.backend.snapshot(view="platform", filters=filters)["platform"]
+            self.assertEqual((result["page"], result["matched"], result["indices"]), (1, 1, [0, 1]))
+            shell = self.backend.snapshot(view="shell")
+            self.assertFalse({"logs", "log_batch", "platform", "ai"} & shell.keys())
+
+    def test_only_selected_server_details_and_visible_log_delta_are_transferred(self):
+        for identifier in ("a", "b"):
+            self.backend.save_server({"id": identifier, "name": "同名", "ssh_alias": identifier})
+            self.backend.training.states[identifier]["snapshot"] = {"tasks": ["探针原日志"],
+                "cards": [{"key": identifier, "details": "训练原文", "status": "运行中"}]}
+        state = self.backend.snapshot(view="server", server_id="b")
+        a, b = state["servers"]
+        self.assertNotIn("snapshot", a)
+        self.assertNotIn("tasks", b["snapshot"])
+        self.assertEqual(b["snapshot"]["cards"], [{"key": "b", "status": "运行中"}])
+        for i in range(40):
+            self.backend._append(str(i))
+        preview = self.backend.snapshot(view="platform")["log_batch"]
+        self.assertEqual(len(preview["lines"]), 30)
+        self.assertNotIn("log_batch", self.backend.snapshot(view="platform", show_log=False))
+        self.backend._append("新样本")
+        delta = self.backend.snapshot(view="logs", log_after=preview["cursor"])["log_batch"]
+        self.assertFalse(delta["reset"])
+        self.assertEqual([row["text"] for row in delta["lines"]], ["新样本"])
+        self.assertEqual(len(self.backend.snapshot(view="logs")["log_batch"]["lines"]), 41)
+
     def test_monitor_stops_only_owned_worker_and_requires_valid_selection(self):
         self.backend.config = replace(self.backend.config,
             telemetry=replace(self.backend.config.telemetry, endpoint="https://gpu.example.invalid/api/latest"))

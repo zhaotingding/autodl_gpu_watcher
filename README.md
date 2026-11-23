@@ -7,6 +7,8 @@
 
 日常使用通过 **Windows 安装包** 部署 Electron 界面及随包 Python 后台。源码开发继续使用独立 Conda 环境 `auto-gpu`。
 
+在 **AutoDL 平台** 可以同时选择主机和 GPU 编号，点卡号查看该入口的采样时间、显存和利用率，关闭详情或切回来后可沿用筛选。底部保留最近 30 行实时输出，点「全部日志」查看本次运行保留的最多 2000 行，向上翻阅时保留阅读位置。服务器页分别显示 SSH 最近成功采样与训练进度识别结果。
+
 ## Windows安装版
 
 V1.2.0 本地安装包位于 `installer/dist/release/1.2.0-project-local/autodl-setup-project-1.2.0-x64-unsigned.exe`，适用 Windows 10/11 x64。该产物为未签名本地验收版。安装目录可写时使用普通权限，目录受限时按实际权限处理。

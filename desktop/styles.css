@@ -68,7 +68,7 @@ body{
 .titlebar-menus{
   display:flex;
   align-items:center;
-  gap:3px;
+  gap:6px;
   height:100%;
   -webkit-app-region:no-drag
 }
@@ -80,7 +80,7 @@ body{
   border-radius:4px;
   color:var(--text);
   background:transparent;
-  font-size:13px;
+  font-size:16px;
   -webkit-app-region:no-drag
 }
 .titlebar-menu:hover,.titlebar-menu[aria-expanded="true"]{
@@ -567,6 +567,14 @@ tr.server-row td{
 .log-line.success{
   color:var(--success)
 }
+.log-line.pending{color:var(--blue)}
+.resource-filters,.page-controls{padding:8px 14px}
+.gpu-link{padding:2px 6px;color:var(--accent);background:transparent}
+.gpu-details{display:grid;grid-template-columns:auto 1fr;gap:8px 18px;margin:0}
+.gpu-details dt,.training-evidence{color:var(--muted)}
+.gpu-details dd{margin:0}
+.training-evidence{margin:6px 0 12px}
+.full-logs .terminal{height:calc(100vh - 250px);max-height:none}
 .training-output{
   height:250px;
   min-height:150px;
