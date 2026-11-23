@@ -373,6 +373,12 @@ if (!app.requestSingleInstanceLock()) {
     })
     const updater = installed && metadata.autodlLocalPreview !== true && process.platform === 'win32'
       ? require('electron-updater').autoUpdater : null
+    if (updater) {
+      const { configureFeed } = require(path.join(installerRoot, 'signed-feed.cjs'))
+      configureFeed(updater, require('electron-updater/out/providers/Provider'),
+        () => require('node:fs').readFileSync(path.join(projectRoot, 'update-public.pem'), 'utf8'),
+        metadata.autodlLocalUpdateTest ? metadata.autodlTestFeed : undefined)
+    }
     updates = createUpdates(updater, {
       notify: value => emit('update', value),
       requestClose: () => {

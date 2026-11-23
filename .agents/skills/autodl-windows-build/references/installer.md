@@ -10,6 +10,7 @@
 - 手动完成页以--autodl-open-setup打开基础设置，可调主题、填现有API密钥或跳过。更新重启--updated进入原工作台。安装、更新和卸载保护config.local.yaml、.ui、runtime及系统凭据。恢复旧偏好可能恢复电源或自动AI选项，用户开始相关任务前须明确其状态。
 - 源码与local-preview不启用公开更新。正式源配置为zhaotingding/autodl_gpu_watcher GitHub Releases，正式构建要求签名及publisher身份。本地未签名验收使用--local-preview，双版本使用独立appId和127.0.0.1源；本地测试不能证明正式签名和公开发布可用。
 - 更新启动10秒后检查，之后每6小时复查。autoDownload=false、autoInstallOnAppQuit=false，用户决定下载安装。正常退出与未保存编辑处理完成后才quitAndInstall。校验失败保留旧应用，重试使用已明确的状态。
+- 2026-11-23，发行入口为 Git Bash 的 `installer/release.sh`。正式链同时使用 Windows 发布者签名与包内绑定的本项目 Ed25519 公钥。先验签再解析同一份清单，用签名版本的 `download/v<版本>/` 地址取包。4 件附件和 `--verify-published` 实际公开下载检查见[开发与协作](../../../../docs/开发与协作.md#构建windows安装包)。测试身份用单独临时密钥、回环源和安装目录。
 
 验证入口包括test_installed_runtime.py、test_installed_profile.cjs、test_desktop_update.cjs、test_installer_relocation.ps1、test_installer_uninstall.ps1和verify_installer.ps1。实际随包UI、数据到达与更新分别使用installed_app_smoke.cjs、installed_platform_smoke.cjs、installed_update_smoke.cjs，资料限定installer/dist/verification。
 

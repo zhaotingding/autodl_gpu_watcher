@@ -7,6 +7,7 @@ function createUpdates(updater, { notify, requestClose, restoreBackend, unavaila
     message: updater ? '可检查是否有新版本。' : unavailableMessage || '源码版请通过仓库更新。自动更新适用于安装版。',
   }
   let downloaded = false
+  let expectedSize
   let handedOff = false
   const status = () => state
   const set = (phase, message, details = {}) => {
@@ -42,17 +43,19 @@ function createUpdates(updater, { notify, requestClose, restoreBackend, unavaila
 
   async function check() {
     if (!updater || busy() || downloaded) return state
-    set('checking', '正在检查公开发布版本…', { canInstall: false })
+    set('checking', '正在检查公开发布版本…', { version: '', canInstall: false })
     try {
       const result = await updater.checkForUpdates()
       const next = result?.updateInfo?.version
       if (!result) return set('error', '当前安装版未启用更新检查。', { version: '' })
       if (result?.isUpdateAvailable && next && !next.split('+')[0].includes('-')) {
+        expectedSize = result.updateInfo.files?.[0]?.size
         return set('available', '发现可用的正式版。', { version: next, canInstall: true })
       }
       return set('current', '当前已是最新正式版。', { version: '' })
     } catch (error) {
       const messages = {
+        ERR_AUTODL_MANIFEST: '更新清单验证失败，请等待发布者修复后重试。',
         ERR_UPDATER_LATEST_VERSION_NOT_FOUND: '暂未找到可更新的公开发布版本。',
         ERR_UPDATER_NO_PUBLISHED_VERSIONS: '暂未找到可更新的公开发布版本。',
         ERR_UPDATER_CHANNEL_FILE_NOT_FOUND: '公开发布暂时缺少更新清单。',
@@ -69,7 +72,10 @@ function createUpdates(updater, { notify, requestClose, restoreBackend, unavaila
       set('downloading', '正在准备下载安装包…', { canInstall: false })
       try {
         // electron-updater 验证发布清单的摘要，并按安装包配置检查签名。
-        await updater.downloadUpdate()
+        const paths = await updater.downloadUpdate()
+        if (expectedSize && (await require('node:fs/promises').stat(paths[0])).size !== expectedSize) {
+          throw new Error('安装包大小与已验签的清单不符')
+        }
       } catch (error) {
         return failed(error, '下载或校验失败。可以稍后重试。', { canInstall: true })
       }

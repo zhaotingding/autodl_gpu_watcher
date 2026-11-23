@@ -4,6 +4,7 @@ const fs = require('node:fs')
 const fsp = require('node:fs/promises')
 const http = require('node:http')
 const path = require('node:path')
+const { Transform } = require('node:stream')
 const { execFileSync } = require('node:child_process')
 const support = require('./installed_test_support.cjs')
 support.ensureWebSocket()
@@ -18,6 +19,7 @@ async function run() {
   const address = /^url:\s*['"]?(http:\/\/127\.0\.0\.1:\d+\/)['"]?\s*$/m.exec(configuration)?.[1]
   assert.ok(address && /^provider:\s*generic\s*$/m.test(configuration), '只允许本机隔离更新源')
   const latest = await fsp.readFile(path.join(feed, 'latest.yml'), 'utf8')
+  const signature = await fsp.readFile(path.join(feed, 'latest.yml.sig'), 'utf8')
   const version = /^version:\s*['"]?(\d+\.\d+\.\d+)['"]?\s*$/m.exec(latest)?.[1]
   const asset = 'autodl-update-test-' + version + '-x64.exe'
   assert.ok(version && latest.includes(asset))
@@ -28,25 +30,36 @@ async function run() {
   const preserved = ['training_rules.yaml', 'ai_usage.sqlite3', 'servers.yaml']
   const before = await Promise.all(preserved.map(name => support.hash(path.join(profile, '.ui', name))))
   const requests = []
-  let corruptManifest = true
+  let fault = 'offline'
   const server = http.createServer(async (request, response) => {
-    const name = decodeURIComponent(new URL(request.url, address).pathname.split('/').at(-1))
-    requests.push(name)
-    if (!['latest.yml', asset, asset + '.blockmap'].includes(name)) { response.writeHead(404).end(); return }
+    const pathname = new URL(request.url, address).pathname
+    requests.push(pathname)
+    if (fault === 'offline') { response.destroy(); return }
+    const name = pathname.split('/').at(-1)
+    const channel = new URL('latest/download/' + name, address).pathname
+    const tagged = new URL('download/v' + version + '/' + name, address).pathname
+    if (!(pathname === channel && ['latest.yml', 'latest.yml.sig'].includes(name)) &&
+        !(pathname === tagged && [asset, asset + '.blockmap'].includes(name))) { response.writeHead(404).end(); return }
     const file = path.join(feed, name)
     const info = await fsp.stat(file).catch(error => {
       if (error.code === 'ENOENT') return null
       throw error
     })
     if (!info) { response.writeHead(404).end(); return }
-    if (name === 'latest.yml' && corruptManifest) {
-      const incorrect = latest.replace(/sha512:\s*\S+/g, 'sha512: ' + Buffer.alloc(64, 7).toString('base64'))
-      response.writeHead(200, { 'Content-Length': Buffer.byteLength(incorrect), 'Content-Type': 'text/yaml', 'Cache-Control': 'no-store' })
-      response.end(incorrect)
+    if (name === 'latest.yml.sig' && fault === 'signature') {
+      response.writeHead(200, { 'Cache-Control': 'no-store' }).end((signature[0] === 'A' ? 'B' : 'A') + signature.slice(1))
       return
     }
-    response.writeHead(200, { 'Content-Length': info.size, 'Content-Type': name.endsWith('.yml') ? 'text/yaml' : 'application/octet-stream' })
+    response.writeHead(200, { 'Content-Length': info.size, 'Cache-Control': 'no-store', 'Content-Type': name.endsWith('.yml') ? 'text/yaml' : 'application/octet-stream' })
     if (request.method === 'HEAD') response.end()
+    else if (name === asset && fault === 'asset') {
+      // 清单仍是有效签名，仅改动实际安装包的第一个字节。
+      let first = true
+      fs.createReadStream(file).pipe(new Transform({ transform(chunk, _, done) {
+        if (first) { chunk[0] ^= 1; first = false }
+        done(null, chunk)
+      } })).pipe(response)
+    }
     else fs.createReadStream(file).on('error', error => response.destroy(error)).pipe(response)
   })
   await new Promise((resolve, reject) => {
@@ -58,8 +71,15 @@ async function run() {
     application = await support.openInstalled(executable, profile, ['--updated'])
     const initial = await application.evaluate("window.watcher.invoke('snapshot')")
     assert.notEqual(initial.app.version, version)
-    await support.wait(() => application.evaluate("window.watcher.invoke('desktop.update.status').then(s=>s.phase==='available')"), '启动后未自动发现新版本', 45000)
-    assert.ok(!requests.includes(asset), '用户点击前开始下载了安装包')
+    await support.wait(() => application.evaluate("window.watcher.invoke('desktop.update.status').then(s=>s.phase==='error')"), '断网未报告更新错误', 45000)
+    assert.equal((await application.evaluate("window.watcher.invoke('snapshot')")).app.version, initial.app.version)
+    fault = 'signature'
+    const invalid = await application.evaluate("window.watcher.invoke('desktop.update.check')")
+    assert.equal(invalid.canInstall, false)
+    assert.match(invalid.message, /清单验证失败/)
+    fault = 'asset'
+    assert.equal((await application.evaluate("window.watcher.invoke('desktop.update.check')")).phase, 'available')
+    assert.ok(!requests.some(route => route.endsWith('.exe')), '用户点击前开始下载了安装包')
     assert.equal(await application.evaluate("!document.querySelector('#app-menu-help .update-dot').hidden"), true)
     await application.evaluate("window.watcher.invoke('desktop.update.check')")
     // 打开与帮助菜单共用的更新对话框，再通过实际按钮开始下载。
@@ -69,8 +89,8 @@ async function run() {
     await support.wait(() => application.evaluate("window.watcher.invoke('desktop.update.status').then(s=>s.phase==='error')"), '摘要错误未拒绝安装', 180000)
     assert.equal(application.child.exitCode, null, '摘要错误关闭了旧应用')
     assert.equal((await application.evaluate("window.watcher.invoke('snapshot')")).app.version, initial.app.version)
-    console.log('错误摘要已实际拒绝，旧版窗口与后台仍可使用。')
-    corruptManifest = false
+    console.log('断网、错误清单签名和损坏安装包均保留了旧版窗口与后台。')
+    fault = ''
     await application.evaluate("checkUpdates()")
     await application.evaluate("document.querySelector('#update-install').click()")
     await support.wait(() => application.child.exitCode === 0, '旧版未在更新前正常退出', 240000)
@@ -89,7 +109,7 @@ async function run() {
     }, '新版本未从原程序位置重新打开', 180000)
     assert.ok(info.profiles.some(value => path.normalize(value) === path.normalize(path.join(profile, '.ui', 'electron'))),
       '自动重开未沿用实际资料根，不能用后续显式参数重开代替此验收')
-    assert.ok(requests.includes(asset), '回环源未收到安装包下载请求')
+    assert.ok(requests.includes(new URL('download/v' + version + '/' + asset, address).pathname), '未使用签名版本的标签下载')
     application.socket.close()
     // 旧实例调试端口不会传给新版，先正常关闭更新重开的该安装实例，再以调试参数读回原资料。
     execFileSync(path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),

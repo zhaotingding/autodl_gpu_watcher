@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
 import { createRequire } from 'node:module'
+import feed from './signed-feed.cjs'
 
 const installer = import.meta.dirname
 const root = path.dirname(installer)
@@ -14,6 +15,7 @@ const { values: options } = parseArgs({ options: {
   'test-version': { type: 'string' },
   'electron-zip': { type: 'string' },
   'local-preview': { type: 'boolean' },
+  'update-public-key': { type: 'string' },
 } })
 const test = Boolean(options['test-feed'])
 const preview = Boolean(options['local-preview'])
@@ -25,14 +27,20 @@ if (!signed) {
 }
 const version = fs.readFileSync(path.join(root, 'src', 'autodl_watcher', '__init__.py'), 'utf8')
   .match(/^__version__\s*=\s*"([^"]+)"/m)?.[1]
-if (!version) throw new Error('读取Auto算力源码版本失败。')
+if (!feed.stableVersion.test(version)) throw new Error('源码必须声明三段稳定版本号。')
+let publicPem
+if (!preview) {
+  const file = options['update-public-key'] || process.env.AUTODL_UPDATE_PUBLIC_KEY
+  if (!file) throw new Error('请使用 AUTODL_UPDATE_PUBLIC_KEY 指定本项目的 Ed25519 公钥。')
+  publicPem = feed.publicKey(fs.readFileSync(file, 'utf8')).export({ format: 'pem', type: 'spki' })
+}
 
 let publish = { provider: 'github', owner: 'zhaotingding', repo: 'autodl_gpu_watcher' }
 if (test) {
   const feed = new URL(options['test-feed'])
   if (feed.protocol !== 'http:' || feed.hostname !== '127.0.0.1' || !feed.port ||
       feed.username || feed.password || feed.search || feed.hash ||
-      !/^\d+\.\d+\.\d+$/.test(options['test-version'] || '')) {
+      !feed.pathname.endsWith('/') || !/^\d+\.\d+\.\d+$/.test(options['test-version'] || '')) {
     throw new Error('本地验收仅使用127.0.0.1 HTTP更新源及独立的三段式--test-version。')
   }
   publish = { provider: 'generic', url: feed.href }
@@ -64,12 +72,13 @@ const config = {
     autodlInstalled: true,
     autodlLocalUpdateTest: test,
     autodlLocalPreview: preview,
+    ...(test ? { autodlTestFeed: publish.url } : {}),
   },
   electronVersion: manifest.devDependencies.electron,
   ...(electronDist ? { electronDist } : {}),
   directories: { output, buildResources: path.dirname(icon) },
   files: ['main.cjs', 'preload.cjs', 'index.html', 'renderer.js', 'styles.css',
-    { from: installer, to: 'installer', filter: ['update.cjs', 'installed-profile.cjs'] }],
+    { from: installer, to: 'installer', filter: ['update.cjs', 'installed-profile.cjs', 'signed-feed.cjs'] }],
   extraResources: [
     { from: backend, to: 'backend' },
     { from: path.join(root, 'src', 'autodl_watcher', 'defaults.yaml'), to: 'config.yaml' },
@@ -77,6 +86,8 @@ const config = {
     { from: path.join(root, 'README.md'), to: 'README.md' },
   ],
   publish: preview ? null : publish,
+  ...(publicPem ? { afterPack: ({ appOutDir }) =>
+    fs.writeFileSync(path.join(appOutDir, 'resources', 'update-public.pem'), publicPem) } : {}),
   npmRebuild: false,
   forceCodeSigning: signed,
   win: { icon, verifyUpdateCodeSignature: signed },
