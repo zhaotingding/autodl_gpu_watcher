@@ -337,11 +337,13 @@ async function chooseFile(event, options) {
 }
 
 if (!app.requestSingleInstanceLock()) {
-  app.quit()
+  // 未取得单实例锁的进程尚无窗口或后台，直接退出以免继续初始化共享缓存。
+  app.exit(0)
 } else {
   app.on('second-instance', () => {
-    if (!window) return
+    if (!window || window.isDestroyed()) return
     if (window.isMinimized()) window.restore()
+    window.show() // 先让已有窗口可见，单独 focus 无法唤回隐藏的窗口。
     window.focus()
   })
   app.whenReady().then(async () => {
@@ -367,7 +369,8 @@ if (!app.requestSingleInstanceLock()) {
       minWidth: 860, minHeight: 660, icon: state.icon?.path || path.join(projectRoot, installed ? 'assets/app-icon.ico' : 'src/autodl_watcher/default.ico'),
       backgroundColor: state.theme === 'light' ? '#fafafa' : '#1b1b1b',
       titleBarStyle: 'hidden', titleBarOverlay: titleBar(state.theme),
-      show: false,
+      // 后台已返回主题和图标，此时直接显示。首帧延迟不能挡住用户打开窗口。
+      show: true,
       // 禁用Chromium拼写检查，避免为模型ID、日志和代码输入自动下载英语词典。
       webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false,
         spellcheck: false },
@@ -403,8 +406,8 @@ if (!app.requestSingleInstanceLock()) {
       event.preventDefault()
       void requestClose()
     })
-    window.once('ready-to-show', () => window.show())
     await window.loadURL(entry)
+    if (!window.isDestroyed() && !window.isMinimized() && !window.isVisible()) window.show()
   }).catch(error => {
     child?.stdin.end()
     dialog.showErrorBox('Auto算力与训练调度启动失败', error.message)

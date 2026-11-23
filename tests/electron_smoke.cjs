@@ -20,6 +20,14 @@ if (typeof WebSocket === 'undefined') {
 }
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+async function beforeTimeout(promise, milliseconds, message) {
+  let timer
+  try {
+    await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), milliseconds)
+    })])
+  } finally { clearTimeout(timer) }
+}
 async function wait(check, message, attempts = 160) {
   for (let i = 0; i < attempts; i++) {
     const result = await check()
@@ -55,7 +63,8 @@ async function run() {
       await fs.symlink(path.join(root, name), junction, 'junction')
       junctions.push({ path: junction, target: path.join(root, name) })
     }
-    argumentsList = ['--env', process.env.CONDA_DEFAULT_ENV || 'auto-gpu', ...debugArguments]
+    const environment = process.env.CONDA_DEFAULT_ENV || 'auto-gpu'
+    argumentsList = environment === 'auto-gpu' ? debugArguments : ['--env', environment, ...debugArguments]
   }
   await fs.mkdir(path.join(isolated, '.ui'))
   await fs.writeFile(path.join(isolated, '.ui/ai.yaml'), 'base_url: https://fixture.invalid/v1\nmodel: fixture-model\nauto_generate: false\n')
@@ -65,8 +74,16 @@ async function run() {
     PYTHONUTF8: '1', PYTHONNOUSERSITE: '1', PYTHONPATH: path.join(root, 'src') }
   delete env.ELECTRON_RUN_AS_NODE
   delete env.PYTHONHOME
+  if (launcherMode) {
+    // 轻量启动器交接后立即退出；Windows -Wait 让测试等到这次启动的整棵进程树释放工作目录。
+    env.AUTODL_TEST_LAUNCHER = executable
+    env.AUTODL_TEST_ARGS = argumentsList.map(arg => '"' + arg + '"').join(' ')
+    executable = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    argumentsList = ['-NoProfile', '-NonInteractive', '-Command',
+      "$ErrorActionPreference='Stop'; $p=Start-Process -FilePath $env:AUTODL_TEST_LAUNCHER -ArgumentList $env:AUTODL_TEST_ARGS -WorkingDirectory $env:AUTODL_APP_ROOT -Wait -PassThru; exit $p.ExitCode"]
+  }
   const processHandle = spawn(executable, argumentsList, {
-    cwd: root, env, windowsHide: false, stdio: ['ignore', 'ignore', 'pipe'],
+    cwd: root, env, windowsHide: launcherMode, stdio: ['ignore', 'ignore', 'pipe'],
   })
   let diagnostic = ''
   processHandle.stderr.setEncoding('utf8').on('data', value => { diagnostic = (diagnostic + value).slice(-3000) })
@@ -78,12 +95,12 @@ async function run() {
   let succeeded = false
   try {
     const port = await wait(async () => {
-      if (processHandle.exitCode !== null && (!launcherMode || processHandle.exitCode !== 0)) {
+      if (processHandle.exitCode !== null) {
         throw new Error('桌面入口启动失败：' + diagnostic)
       }
       const value = await fs.readFile(path.join(isolated, '.ui', 'electron', 'DevToolsActivePort'), 'utf8').catch(() => '')
       return value.split('\n')[0].trim()
-    }, '未取得本机Electron调试端口。')
+    }, '未取得本机Electron调试端口。', launcherMode ? 800 : 160) // 冷启动还包括轻量EXE和Conda环境检查。
     const page = await wait(async () => {
       const pages = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json()
       return pages.find(item => item.url === 'autogpu://app/index.html')
@@ -182,6 +199,13 @@ async function run() {
       const colors = captureChrome('window-dark.png')
       assert.deepEqual(colors.header_pixel.slice(0, 3), [36, 36, 36], JSON.stringify(colors))
       assert.deepEqual(colors.controls_pixel.slice(0, 3), [36, 36, 36], JSON.stringify(colors))
+      if (launcherMode) {
+        const again = spawnSync(python, ['-s', path.join(__dirname, 'electron_window_capture.py'), String(chromePid),
+          path.join(isolated, 'window-dark.png'), '--verify-relaunch'], { env, encoding: 'utf8', windowsHide: true })
+        assert.equal(again.status, 0, again.stderr || again.stdout)
+        assert.deepEqual(JSON.parse(again.stdout), { restored: true, pid: chromePid })
+        assert.equal(await evaluate("window.watcher.invoke('snapshot',{view:'shell'}).then(s=>s.app.root)"), isolated)
+      }
       await evaluate("document.querySelector('#app-menu-file').click()")
       await wait(() => evaluate("document.querySelector('#app-menu-file').getAttribute('aria-expanded')==='true'"), '文件菜单未响应点击。')
       await pause(150)
@@ -342,12 +366,8 @@ async function run() {
       await capture('network-light.png')
     }
     await evaluate("window.watcher.invoke('desktop.close')")
-    await Promise.race([windowClosed, pause(10000).then(() => {
-      if (socket.readyState !== WebSocket.CLOSED) throw new Error('窗口关闭后桌面调试连接仍在运行。')
-    })])
-    await Promise.race([exited, pause(10000).then(() => {
-      if (processHandle.exitCode === null) throw new Error('关闭后源码入口未正常退出。')
-    })])
+    await beforeTimeout(windowClosed, 10000, '窗口关闭后桌面调试连接仍在运行。')
+    await beforeTimeout(exited, launcherMode ? 60000 : 10000, '关闭后启动进程仍未退出。')
     assert.equal(processHandle.exitCode, 0)
     const trace = await wait(async () => {
       try { return JSON.parse(await fs.readFile(networkLog, 'utf8')) } catch { return null }

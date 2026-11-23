@@ -1,11 +1,13 @@
-"""只读取测试给定PID的可见窗口，用于核对原生标题栏及菜单显示。"""
+"""在测试指定的窗口中核对原生标题栏、菜单和重复启动后的可见状态。"""
 from __future__ import annotations
 
 import argparse
 import ctypes
 from ctypes import wintypes
 import json
+import os
 from pathlib import Path
+import subprocess
 import time
 
 from PIL import ImageGrab
@@ -16,6 +18,7 @@ def main():
     parser.add_argument("pid", type=int)
     parser.add_argument("output", type=Path)
     parser.add_argument("--cancel-menu", action="store_true")
+    parser.add_argument("--verify-relaunch", action="store_true")
     args = parser.parse_args()
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.SetProcessDpiAwarenessContext.argtypes = [wintypes.HANDLE]
@@ -51,6 +54,36 @@ def main():
     if not windows:
         raise RuntimeError(f"测试PID {args.pid} 没有可见窗口")
     _, hwnd, rectangle = max(windows, key=lambda value: value[0])
+    if args.verify_relaunch:
+        # 只隐藏调试端口已确认的测试窗口，再通过同一份轻量 EXE 重新打开它。
+        root = args.output.resolve().parent
+        if root != Path(os.environ["AUTODL_APP_ROOT"]).resolve() or not (root / "AutoDLWatcher.exe").is_file():
+            raise RuntimeError("重复启动测试只接受此隔离资料目录中的启动器")
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.ShowWindow(hwnd, 0)
+        if user32.IsWindowVisible(hwnd):
+            raise AssertionError("测试窗口未进入隐藏状态")
+        # 轻量 EXE 会先退出。等到第二次启动的 Conda 和 Electron 子树都退出，
+        # 才能判定打开请求已被原窗口接管，并安全回收隔离目录。
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        script = ("$ErrorActionPreference='Stop'; $opts=@{}; "
+                  "if($env:CONDA_DEFAULT_ENV -ne 'auto-gpu'){$opts.ArgumentList=@('--env',$env:CONDA_DEFAULT_ENV)}; "
+                  "$p=Start-Process -FilePath (Join-Path $env:AUTODL_APP_ROOT 'AutoDLWatcher.exe') "
+                  "-WorkingDirectory $env:AUTODL_APP_ROOT @opts -Wait -PassThru; exit $p.ExitCode")
+        subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+                       cwd=root, check=True, timeout=120, creationflags=subprocess.CREATE_NO_WINDOW)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value != args.pid:
+                raise AssertionError("重复启动替换了原测试窗口")
+            if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+                print(json.dumps({"restored": True, "pid": args.pid}))
+                return
+            time.sleep(.1)
+        raise AssertionError("再次双击后原主窗口仍然隐藏")
     was_topmost = bool(user32.GetWindowLongW(hwnd, -20) & 0x00000008)
     flags = 0x0001 | 0x0002 | 0x0010  # 保留尺寸、位置及键盘焦点，只使本测试窗口暂时可见。
     try:
