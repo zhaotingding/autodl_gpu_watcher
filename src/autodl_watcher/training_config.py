@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
+from pathlib import PurePosixPath
 import re
 
 from .yaml_settings import read_settings, settings_source, write_settings
@@ -22,6 +23,7 @@ class TrainingServer:  # SSH凭据仍由用户的OpenSSH管理，本地配置只
     scripts: str = DEFAULT_SCRIPTS
     stalled_minutes: float = 120
     pinned: bool = False  # 新服务器由用户选择是否固定到主窗口标签，不按名称预设。
+    nas_path: str = ""  # 此 SSH 用户下的共享目录。留空时只检查外网。
 
     def validate(self):
         if not self.id or not self.name.strip() or not re.fullmatch(r"[\w.@:-]+", self.ssh_alias) or self.ssh_alias.startswith("-"):
@@ -30,6 +32,9 @@ class TrainingServer:  # SSH凭据仍由用户的OpenSSH管理，本地配置只
             raise ValueError("请填写远程Python程序路径")
         if self.project and not self.project.startswith("/"):
             raise ValueError("项目目录须为远程绝对路径，留空表示当前SSH用户的训练")
+        if not isinstance(self.nas_path, str) or (self.nas_path and (
+                not PurePosixPath(self.nas_path).is_absolute() or not self.nas_path.isprintable())):
+            raise ValueError("NAS 目录须为远程 Linux 绝对路径，留空则跳过 NAS 检查")
         if self.entry and not re.fullmatch(r"autodl-\d+-\d+", self.entry):
             raise ValueError("AutoDL入口应为autodl-203-1这样的编号")
         if not self.scripts.strip() or not math.isfinite(float(self.stalled_minutes)) or float(self.stalled_minutes) <= 0:

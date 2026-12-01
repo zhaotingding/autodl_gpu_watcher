@@ -84,7 +84,7 @@ class DesktopBackend:
         self.server_path = self.local / "servers.yaml"
         self.servers = load_servers(self.server_path)
         self.events = queue.Queue()
-        self.training = TrainingService(self.events)
+        self.training = TrainingService(self.events, check_server_health=True)
         self.ai = DesktopAI(self.local / "ai.yaml", self.training)
         self.training.ai = self.ai
         for server in self.servers:
@@ -280,6 +280,7 @@ class DesktopBackend:
                         {"id": server.id, "name": server.name, "pinned": server.pinned})
                 item["status"] = status if selected or view is None else {"active": status["active"]}
                 if selected or view is None:
+                    item["health"] = self.training.health(server.id)
                     sample = self.training.snapshot(server.id)
                     if selected and sample:
                         # 原日志仅在打开详情时从同一张任务卡取回，轮询不复制探针原文。
@@ -521,13 +522,15 @@ class DesktopBackend:
                 self.process.stdin.flush()
                 self.status = "正在正常关闭登录窗口并核验会话"
             return {"checking": True}
-        if method in {"training.start", "training.stop"}:
+        if method in {"training.start", "training.stop", "training.check_health"}:
             with self._lock:
                 server_id = params["server_id"]
                 if self.closing:
                     raise ValueError("应用正在退出")
                 if method == "training.start":
                     self.training.start(server_id, positive_seconds(str(params.get("interval", 60))))
+                elif method == "training.check_health":
+                    self.training.check_health(server_id)
                 else:
                     self.training.stop(server_id)
             return {"accepted": True}

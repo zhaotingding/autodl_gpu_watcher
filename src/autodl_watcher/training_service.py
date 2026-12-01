@@ -10,6 +10,9 @@ from .training_connection import TrainingConnection
 from .training_tracker import TrainingTracker
 
 
+HEALTH_MIN_INTERVAL = 60
+
+
 @dataclass(frozen=True)
 class TrainingResult:
     snapshot: dict
@@ -22,9 +25,16 @@ class ConnectionClosed:
     error: str = ""
 
 
+@dataclass(frozen=True)
+class HealthChecked:
+    report: dict
+    standalone: bool
+
+
 class TrainingService:
-    def __init__(self, events):
+    def __init__(self, events, *, check_server_health=False):
         self.events = events
+        self.check_server_health = check_server_health
         self.states = {}
         self._closers = []
         self.on_snapshot = None  # 结果接纳后在主线程通知，不让后台作业访问控件。
@@ -54,12 +64,12 @@ class TrainingService:
     def network_targets(self):
         targets = {}
         for state in self.states.values():
-            connection = state["connection"]
-            process = connection.process
-            if process is not None and process.poll() is None:
-                server = connection.server  # 使用实际活动连接，不能用尚未生效的pending配置。
-                targets[process.pid] = {"purpose": f"训练 SSH · {server.name}",
-                                        "target": f"ssh://{server.ssh_alias}", "kind": "SSH"}
+            for connection, purpose in ((state["connection"], "训练 SSH"), (state["health_connection"], "连通性检查 SSH")):
+                process = connection.process if connection is not None else None
+                if process is not None and process.poll() is None:
+                    server = connection.server  # 使用实际活动连接，不能用尚未生效的pending配置。
+                    targets[process.pid] = {"purpose": f"{purpose} · {server.name}",
+                                            "target": f"ssh://{server.ssh_alias}", "kind": "SSH"}
         return targets
 
     def monitored_snapshots(self):
@@ -73,6 +83,11 @@ class TrainingService:
             "closing": self._closing(state), "samples": connection.samples, "attempts": connection.attempts,
             "last_sample_at": state.get("last_sample_at"), "failures": state["failures"],
         }
+
+    def health(self, server_id):
+        state = self.states[server_id]
+        return {"checking": state["checking_health"], "last": state["health"],
+                "failure": state["health_failure"], "nas_path": state["server"].nas_path}
 
     def stopping(self, server_id):
         state = self.states.get(server_id)
@@ -88,7 +103,8 @@ class TrainingService:
         self.states[server.id] = dict(server=server, tracker=TrainingTracker(server, lambda task: self.rule_entry(server, task)),
                                       active=False, busy=False, generation=(state["generation"] + 1 if state else 0),
                                       due=0, interval=60, snapshot=None, pending=None, reparse_pending=False,
-                                      connection=TrainingConnection(server), failures=0, close_thread=None)
+                                      connection=TrainingConnection(server), failures=0, close_thread=None,
+                                      health=None, health_failure=None, checking_health=False, health_due=0, health_connection=None)
 
     def rule_entry(self, server, task):
         assistant = getattr(self, "ai", None)
@@ -112,12 +128,32 @@ class TrainingService:
         if state.get("pending"):
             self.register(state["pending"])
             state = self.states[server_id]
-        if any(other["active"] and other["server"].ssh_alias.casefold() == state["server"].ssh_alias.casefold()
-               for key, other in self.states.items() if key != server_id):
-            raise ValueError("此SSH连接已在另一服务器页面监控，请先停止那一页")
+        self._check_alias_available(server_id, state)
         if state["connection"].closed:
             state["connection"] = TrainingConnection(state["server"])
         state.update(active=True, interval=interval, due=state["due"] if state["failures"] else 0)
+
+    def _check_alias_available(self, server_id, state):
+        if any(other["server"].ssh_alias.casefold() == state["server"].ssh_alias.casefold()
+               and (other["active"] or other["health_connection"] is not None or self._closing(other))
+               for key, other in self.states.items() if key != server_id):
+            raise ValueError("此 SSH 别名正在另一服务器页面监控或检查，请使用对应页面")
+
+    def check_health(self, server_id):
+        state = self.states[server_id]
+        if state["busy"] or self._closing(state):
+            raise ValueError("服务器正在采集、检查或停止，请稍后再检查")
+        if not state["active"] and state["pending"]:
+            self.register(state["pending"])
+            state = self.states[server_id]
+        self._check_alias_available(server_id, state)
+        # 监控已停止时，使用仅属于此检查的连接，不改训练计数，也不开始训练采样。
+        temporary = not state["active"]
+        connection = TrainingConnection(state["server"]) if temporary else state["connection"]
+        state.update(busy=True, checking_health=True, health_due=time.monotonic() + HEALTH_MIN_INTERVAL,
+                     health_connection=connection if temporary else None)
+        threading.Thread(target=self._collect_health, args=(server_id, state["generation"], connection),
+                         kwargs={"standalone": True, "temporary": temporary}, daemon=True).start()
 
     @staticmethod
     def _closing(state):
@@ -127,13 +163,16 @@ class TrainingService:
     def _close_connection(self, server_id, state):
         if self._closing(state):
             return
-        connection, generation = state["connection"], state["generation"]
+        connections = (state["connection"], state["health_connection"])
+        generation = state["generation"]
         def close():
             error = ""
-            try:
-                connection.close()
-            except Exception as exc:
-                error = f"{type(exc).__name__}：{exc}"
+            for connection in connections:
+                if connection is not None:
+                    try:
+                        connection.close()
+                    except Exception as exc:
+                        error = f"{type(exc).__name__}：{exc}"
             self.events.put(("training", (server_id, generation, ConnectionClosed(error), "")))
         thread = threading.Thread(target=close, daemon=True)
         state["close_thread"] = thread
@@ -142,7 +181,7 @@ class TrainingService:
 
     def stop(self, server_id):
         state = self.states[server_id]
-        state.update(active=False, generation=state["generation"] + 1, reparse_pending=False)
+        state.update(active=False, generation=state["generation"] + 1, reparse_pending=False, checking_health=False)
         self._close_connection(server_id, state)  # terminate/wait 只在收尾线程执行，按钮立即返回。
 
     def tick(self):
@@ -151,9 +190,13 @@ class TrainingService:
         now = time.monotonic()
         for server_id, state in self.states.items():
             if state["active"] and not state["busy"] and now >= state["due"]:
-                state.update(busy=True, due=now + state["interval"])
+                check_health = self.check_server_health and now >= state["health_due"]
+                state.update(busy=True, due=now + state["interval"], checking_health=check_health)
+                if check_health:
+                    state["health_due"] = now + HEALTH_MIN_INTERVAL
                 threading.Thread(target=self._collect,
-                                 args=(server_id, state["generation"], state["tracker"], state["connection"]), daemon=True).start()
+                                 args=(server_id, state["generation"], state["tracker"], state["connection"]),
+                                 kwargs={"check_health": check_health}, daemon=True).start()
 
     @staticmethod
     def _parsed(tracker, result, reparse=False):
@@ -163,7 +206,29 @@ class TrainingService:
             snapshot.update(received_at=result["received_at"], error=result.get("error", ""))
         return TrainingResult(snapshot, tracker, reparse)
 
-    def _collect(self, server_id, generation, tracker, connection):
+    def _collect_health(self, server_id, generation, connection, *, standalone=False, temporary=False):
+        checks, error = {}, ""
+        try:
+            checks = connection.check_health()
+        except Exception as exc:
+            error = str(exc)[:240] or type(exc).__name__
+        if temporary:
+            try:
+                connection.close()
+            except Exception as exc:
+                error = error or f"临时 SSH 连接收尾失败：{str(exc)[:200]}"
+        report = {"checked_at": time.time(), "ssh_alias": connection.server.ssh_alias,
+                  "nas_path": connection.server.nas_path, "checks": checks, "error": error}
+        self.events.put(("training", (server_id, generation, HealthChecked(report, standalone), "")))
+        return error
+
+    def _collect(self, server_id, generation, tracker, connection, *, check_health=False):
+        if check_health:
+            # 先接收连通性结果。即使后续训练日志位于掉线的 NAS，指示灯也可及时更新。
+            error = self._collect_health(server_id, generation, connection)
+            if error:
+                self.events.put(("training", (server_id, generation, None, error)))
+                return  # SSH 本轮失败，交给原有退避。不要在同一轮再拨一次。
         try:
             result, error = self._parsed(tracker, connection.collect(tracker.previous())), ""
         except Exception as exc:
@@ -186,6 +251,15 @@ class TrainingService:
         server_id, generation, result, error = value
         state = self.states.get(server_id)
         if not state:
+            return
+        if isinstance(result, HealthChecked):
+            if result.standalone:
+                state.update(busy=False, health_connection=None)
+            if generation == state["generation"]:
+                state.update(checking_health=False, health=result.report)
+                if result.report["error"] or any(check["status"] == "failed" for check in result.report["checks"].values()):
+                    state["health_failure"] = result.report
+            self._run_pending_reparse(server_id, state)
             return
         if isinstance(result, ConnectionClosed):
             if generation != state["generation"]:

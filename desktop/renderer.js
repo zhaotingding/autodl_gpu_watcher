@@ -269,6 +269,42 @@ function metricLine(label, summary) {
   return `<div class="metric-line"><span class="metric-label">${escapeHtml(label)}</span><div class="metric-values">${escapeHtml(metrics(summary))}<span class="subtle">${summary?.epoch != null ? ` · Epoch ${escapeHtml(summary.epoch)}` : ""}${summary?.step != null ? ` / Step ${number(summary.step)}` : ""}</span></div></div>`;
 }
 
+function trainingHealth(server) {
+  const health = server.health || {};
+  const last = health.last;
+  const items = [["internet", "外网", "HTTPS"], ["nas", "NAS", health.nas_path || "在连接设置填写共享目录"]];
+  const lamps = items.map(([key, name, fallback]) => {
+    const check = last?.checks[key];
+    const level = health.checking ? "" : check?.status === "ok" ? "success" : check?.status === "failed" ? "error" : "";
+    const label = key === "nas" && !health.nas_path ? "未配置" :
+      health.checking ? "检查中" : level === "success" ? "正常" : level === "error" ? "失败" :
+      last?.error ? "未测到" : "待检查";
+    const target = escapeHtml(check?.target || fallback);
+    return `<div class="health-item"><div class="inline-status ${level}" data-health="${key}"><span class="signal" aria-hidden="true"></span><strong>${name}</strong><span>${label}</span></div>
+      <div class="subtle health-target" title="${target}">${target}</div></div>`;
+  }).join("");
+  return `<section class="training-health" aria-label="服务器连通性">
+    <div class="health-heading"><h2>服务器连通性</h2><div class="actions-group">
+      ${button("training-check-health", "立即检查", server.status?.busy || server.status?.closing ? "disabled" : "")}
+      ${button("training-health-report", "失败报告", health.failure ? "" : "disabled")}
+    </div></div>
+    <div class="health-items" role="status">${lamps}</div>
+    ${last ? `<p class="subtle health-time" title="${escapeHtml(dateTime(last.checked_at))}">上次检查 ${escapeHtml(clock(last.checked_at))}</p>` : ""}
+  </section>`;
+}
+
+function openHealthReport(server) {
+  const report = server.health.failure;
+  const lines = [`服务器 ${server.name}（${report.ssh_alias}）`, `检查时间 ${dateTime(report.checked_at)}`];
+  if (report.error) lines.push(`SSH 检查 · ${report.error}`);
+  for (const [key, name, target] of [["internet", "外网", "HTTPS"], ["nas", "NAS", report.nas_path]]) {
+    const check = report.checks[key];
+    if (check) lines.push(`${name} · ${check.status === "ok" ? "正常" : "失败"}\n目标 ${check.target}\n结果 ${check.detail}`);
+    else lines.push(target ? `${name} · 未测到\n目标 ${target}` : `${name} · 未配置`);
+  }
+  return openDialog("连通性失败报告", `<pre class="detail-pre wrap-pre">${escapeHtml(lines.join("\n\n"))}</pre>`);
+}
+
 function trainingPage(server) {
   const status = server.status || {};
   const snapshot = server.snapshot;
@@ -285,11 +321,13 @@ function trainingPage(server) {
     status.last_sample_at ? "SSH 最近成功采样 " + clock(status.last_sample_at) : "SSH 等待首次采样";
   const live = cards.filter(card => card.alive && !card.history);
   const known = live.filter(card => card.progress?.phase && card.progress.phase !== "unknown").length;
-  return `<div class="toolbar">${button("training-start", "开始训练监控", `class="primary" ${status.active || status.busy || status.closing ? "disabled" : ""}`)}${button("training-stop", "停止", status.active ? "" : "disabled")}
-    <label>采样间隔 <input id="training-interval" type="number" min="1" value="${escapeHtml(status.interval || 60)}" aria-label="训练采样间隔"> 秒</label><span class="spacer"></span>${button("server-settings", "连接设置")}${!server.pinned ? button("hide-server", "收起页面") : ""}</div>
+  return `<div class="training-overview"><div>
+    <div class="toolbar">${button("training-start", "开始训练监控", `class="primary" ${status.active || status.busy || status.closing ? "disabled" : ""}`)}${button("training-stop", "停止", status.active ? "" : "disabled")}
+    <label>采样间隔 <input id="training-interval" type="number" min="1" value="${escapeHtml(status.interval || 60)}" aria-label="训练采样间隔"> 秒</label></div>
     <div class="inline-status training-status ${warning ? "warning" : status.active && status.last_sample_at ? "success" : ""}"><span class="signal"></span>${escapeHtml(ssh)}${snapshot?.user ? " · " + escapeHtml(snapshot.user) : ""}<span class="subtle">· 采集 ${status.samples || 0} 次 / 连接尝试 ${status.attempts || 0} 次${status.pending ? " · 新连接下次启动生效" : ""}</span></div>
     ${warning ? `<p class="warning-text">${escapeHtml(warning)}</p>` : ""}
     <p class="training-evidence">训练进度 · ${!status.last_sample_at ? "等待采样证据" : `最近采样有 ${live.length} 个存活任务，${known} 个已识别阶段`}</p>
+    </div>${trainingHealth(server)}<div class="training-settings">${button("server-settings", "连接设置")}${!server.pinned ? button("hide-server", "收起页面") : ""}</div></div>
     <section class="panel"><div class="panel-header"><h2>GPU 与进程</h2><span class="subtle">${snapshot?.container ? "容器编号与平台 GPU 编号独立" : "整卡与进程显存分列"}</span></div><div class="table-scroll training-output" aria-label="SSH监控面板"><table><thead><tr><th>GPU</th><th>整卡显存 / GiB</th><th>利用率</th><th>温度</th><th>用户</th><th>PID</th><th>进程 / GiB</th><th>进程 / 配置</th><th>进程开始</th><th>已运行</th></tr></thead><tbody>${gpuRows}</tbody></table>${!gpuRows ? empty(snapshot?.gpu_error || "等待 SSH 采样", snapshot ? "采集器未返回可用 GPU 信息，训练进程状态见下方。" : "从 SSH 读取 GPU、本人进程和训练日志。") : ""}</div></section>
     ${history ? button("toggle-history", `${state.showHistory.has(server.id) ? "收起" : "查看"}历史运行（${history}）`, 'class="quiet history-toggle"') : ""}
     <div class="training-cards">${visible.map((card) => taskCard(card, server)).join("") || `<section class="panel">${empty(snapshot ? "无匹配训练进程" : "等待训练采集", `范围 ${server.project || "当前 SSH 用户"} · 脚本 ${server.scripts}`)}</section>`}</div>`;
@@ -311,7 +349,7 @@ function taskCard(card, server) {
 
 function settingsPage() {
   const tabs = [["monitor", "AutoDL 监控"], ["servers", "服务器连接"], ["ai", "AI 规则"], ["usage", "用量与消费"], ["icon", "应用图标"]];
-  return `<label class="settings-search">查找设置 <input id="settings-search" type="search" value="${escapeHtml(state.settingsQuery)}" placeholder="监控、SSH、密钥、费用…" /></label><div class="settings-tabs" role="tablist">${tabs.map(([id, label]) => `<button type="button" role="tab" aria-selected="${state.settingsTab === id}" class="tab-button ${state.settingsTab === id ? "active" : ""}" data-settings="${id}" data-keywords="${({monitor:"GPU Telemetry 密码 电源 开机 外观 主题",servers:"主机 SSH 固定 路径",ai:"模型 密钥 接口 计价 提示词",usage:"Token 账本 费用",icon:"快捷方式 ICO"})[id]}">${label}</button>`).join("")}</div><div class="settings-content" id="settings-content"></div>`;
+  return `<label class="settings-search">查找设置 <input id="settings-search" type="search" value="${escapeHtml(state.settingsQuery)}" placeholder="监控、SSH、密钥、费用…" /></label><div class="settings-tabs" role="tablist">${tabs.map(([id, label]) => `<button type="button" role="tab" aria-selected="${state.settingsTab === id}" class="tab-button ${state.settingsTab === id ? "active" : ""}" data-settings="${id}" data-keywords="${({monitor:"GPU Telemetry 密码 电源 开机 外观 主题",servers:"主机 SSH 固定 路径 NAS 共享",ai:"模型 密钥 接口 计价 提示词",usage:"Token 账本 费用",icon:"快捷方式 ICO"})[id]}">${label}</button>`).join("")}</div><div class="settings-content" id="settings-content"></div>`;
 }
 
 function monitorSettings(snapshot) {
@@ -328,7 +366,7 @@ function serverSettings(snapshot) {
   const servers = snapshot.servers || [];
   const existing = servers.find((server) => server.id === state.editingServer);
   const server = existing || { id: "", name: "", ssh_alias: "", python: "python3", project: "", entry: "", scripts: "train.py,trainer.py,train_*.py", stalled_minutes: 120, pinned: false };
-  return `<div class="server-layout"><div class="server-list">${servers.map((item) => `<button type="button" class="${item.id === state.editingServer ? "active" : ""}" data-edit-server="${escapeHtml(item.id)}">${escapeHtml(item.name)}</button>`).join("")}${button("new-server", "＋ 添加服务器", 'class="add-server"')}</div><div><h2 class="form-section">${existing ? escapeHtml(existing.name) : "添加服务器"}</h2><form id="server-form" data-server="${escapeHtml(server.id)}"><div class="form-grid">${field("server-name", "显示名称", server.name, "text", "required")}${field("server-alias", "SSH 别名", server.ssh_alias, "text", "required")}${field("server-python", "远程 Python", server.python, "text", "required")}${field("server-project", "远程项目目录", server.project, "text", 'placeholder="可选，远程绝对路径"')}${field("server-entry", "AutoDL 入口", server.entry, "text", 'placeholder="可选，例如 autodl-203-1"')}${field("server-scripts", "脚本 / 通配符", server.scripts, "text", "required")}${field("server-stalled", "无进展提醒 / 分钟", server.stalled_minutes, "number", 'min="1" required')}${check("server-pinned", "固定在导航栏", server.pinned)}</div><p class="form-note">SSH 凭据使用系统 OpenSSH 配置。连接字段修改在下次启动训练监控时生效。</p><div class="form-actions">${existing ? button("open-server", "打开训练页") : ""}<button type="submit" class="primary">保存连接</button></div></form></div></div>`;
+  return `<div class="server-layout"><div class="server-list">${servers.map((item) => `<button type="button" class="${item.id === state.editingServer ? "active" : ""}" data-edit-server="${escapeHtml(item.id)}">${escapeHtml(item.name)}</button>`).join("")}${button("new-server", "＋ 添加服务器", 'class="add-server"')}</div><div><h2 class="form-section">${existing ? escapeHtml(existing.name) : "添加服务器"}</h2><form id="server-form" data-server="${escapeHtml(server.id)}"><div class="form-grid">${field("server-name", "显示名称", server.name, "text", "required")}${field("server-alias", "SSH 别名", server.ssh_alias, "text", "required")}${field("server-python", "远程 Python", server.python, "text", "required")}${field("server-project", "远程项目目录", server.project, "text", 'placeholder="可选，远程绝对路径"')}${field("server-nas-path", "NAS 共享目录", server.nas_path, "text", 'placeholder="/mnt/nas，留空跳过"')}${field("server-entry", "AutoDL 入口", server.entry, "text", 'placeholder="可选，例如 autodl-203-1"')}${field("server-scripts", "脚本 / 通配符", server.scripts, "text", "required")}${field("server-stalled", "无进展提醒 / 分钟", server.stalled_minutes, "number", 'min="1" required')}${check("server-pinned", "固定在导航栏", server.pinned)}</div><p class="form-note">SSH 凭据使用系统 OpenSSH 配置。已运行的监控在下次启动时应用新设置。NAS 使用远程 Linux 绝对路径。</p><div class="form-actions">${existing ? button("open-server", "打开训练页") : ""}<button type="submit" class="primary">保存连接</button></div></form></div></div>`;
 }
 
 function aiSettingsForm(config, hasKey) {
@@ -644,6 +682,8 @@ document.addEventListener("click", async (event) => {
     if (action === "login-finish") await call("login.finish", {}, target);
     if (action === "training-start") await call("training.start", { server_id: server.id, interval: Number($("#training-interval").value) }, target);
     if (action === "training-stop") await call("training.stop", { server_id: server.id }, target);
+    if (action === "training-check-health") await call("training.check_health", { server_id: server.id }, target);
+    if (action === "training-health-report") return openHealthReport(server);
     if (action === "server-settings") {
       state.editingServer = server.id;
       state.settingsTab = "servers";
@@ -730,7 +770,7 @@ async function saveSettingsForm(form, submitter = null) {
       toast("采集站设置已保存。");
     } else if (form.id === "server-form") {
       const server = { id: form.dataset.server || crypto.randomUUID(), name: val("server-name").trim(), ssh_alias: val("server-alias").trim(),
-        python: val("server-python").trim(), project: val("server-project").trim(), entry: val("server-entry").trim(),
+        python: val("server-python").trim(), project: val("server-project").trim(), nas_path: val("server-nas-path").trim(), entry: val("server-entry").trim(),
         scripts: val("server-scripts").trim(), stalled_minutes: Number(val("server-stalled")) };
       if (!form.dataset.server) server.pinned = checked("server-pinned");
       await call("servers.save", { server }, submitter);

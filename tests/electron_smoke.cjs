@@ -241,10 +241,11 @@ async function run() {
     await evaluate("const u=document.querySelector('#monitor-user');u.value='跨页草稿';u.dispatchEvent(new Event('input',{bubbles:true}))")
     await evaluate("document.querySelector('[data-settings=servers]').click()")
     await wait(() => evaluate("!!document.querySelector('#server-form')"), '服务器设置未打开。')
-    await evaluate("(() => { document.querySelector('#server-name').value='隔离服务器'; document.querySelector('#server-alias').value='example-fixture'; document.querySelector('#server-pinned').checked=true; document.querySelector('#server-form').requestSubmit(); })()")
+    await evaluate("(() => { document.querySelector('#server-name').value='隔离服务器'; document.querySelector('#server-alias').value='example-fixture'; document.querySelector('#server-nas-path').value='/mnt/fixture'; document.querySelector('#server-pinned').checked=true; document.querySelector('#server-form').requestSubmit(); })()")
     await wait(() => evaluate("window.watcher.invoke('snapshot').then(s=>s.servers.length===1 && s.servers[0].pinned)"), '服务器表单未保存。')
     const server = (await evaluate("window.watcher.invoke('snapshot')")).servers[0]
     assert.ok(server.id)
+    assert.equal(server.nas_path, '/mnt/fixture')
     state = await evaluate("window.watcher.invoke('snapshot')")
     assert.equal(state.servers.length, 1)
     assert.equal(state.servers[0].pinned, true)
@@ -252,6 +253,8 @@ async function run() {
     await wait(() => evaluate(`!!document.querySelector('[data-page="server:${server.id}"]')`), '固定的服务器未出现在导航。')
     await evaluate(`document.querySelector('[data-page="server:${server.id}"]').click()`)
     await wait(() => evaluate("!!document.querySelector('[data-action=training-start]')"), '独立训练页面未打开。')
+    assert.match(await evaluate("document.querySelector('[data-health=nas]').textContent"), /待检查/)
+    assert.equal(await evaluate("document.querySelector('[data-action=training-health-report]').disabled"), true)
     await evaluate("document.querySelector('[data-action=server-settings]').click()")
     await wait(() => evaluate("!!document.querySelector('#server-pinned')"), '连接设置入口未打开。')
     await evaluate("document.querySelector('#server-pinned').click()")
@@ -334,6 +337,11 @@ async function run() {
         server.name='隔离服务器 · 合成展示'
         server.pinned=true
         server.status={active:true,busy:false,closing:false,interval:120,samples:18,attempts:1,last_sample_at:now}
+        const health = {checked_at:now,ssh_alias:'example-fixture',nas_path:'/mnt/fixture',error:'',checks:{
+          internet:{status:'ok',target:'https://github.com/',detail:'HTTPS HEAD 返回 HTTP 200'},
+          nas:{status:'failed',target:'/mnt/fixture',detail:'5 秒内未取得结果'},
+        }}
+        server.health={nas_path:health.nas_path,last:health,failure:health,checking:false}
         server.snapshot={received_at:now,user:'fixture',gpus:[{index:0,memory_used:23593,memory_total:32768,util:98,temperature:66}],
           gpu_processes:[{gpu_index:0,pid:5120,user:'fixture',memory_used:22000,process:'experiment.py',config:'示例实验',started_at:now-7200}],
           cards:[{key:'fixture-task',name:'重构展示实验',pid:5120,user:'fixture',alive:true,level:'success',status:'正在训练',
@@ -352,7 +360,17 @@ async function run() {
       await capture('platform-light.png')
       await evaluate("state.snapshot.theme='dark'; applyTheme('dark')")
       await evaluate('showFixturePage("server:" + state.snapshot.servers[0].id)')
+      assert.equal(await evaluate("document.querySelector('[data-health=internet]').classList.contains('success')"), true)
+      assert.equal(await evaluate("document.querySelector('[data-health=nas]').classList.contains('error')"), true)
       await capture('training-dark.png')
+      await evaluate("document.querySelector('[data-action=training-health-report]').click()")
+      assert.equal(await evaluate("document.querySelector('#detail-dialog').open"), true)
+      const report = await evaluate("document.querySelector('#dialog-content').textContent")
+      assert.match(report, /example-fixture/)
+      assert.match(report, /\/mnt\/fixture/)
+      assert.match(report, /5 秒内未取得结果/)
+      await capture('health-report.png')
+      await evaluate("document.querySelector('#dialog-close').click()")
       await evaluate("state.snapshot.theme='light'; applyTheme('light'); state.renderingKey=''; render()")
       await capture('training-light.png')
       await evaluate("state.snapshot.theme='dark'; applyTheme('dark'); state.settingsTab='monitor'; showFixturePage('settings')")

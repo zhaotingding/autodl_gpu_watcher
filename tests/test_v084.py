@@ -18,6 +18,12 @@ CHILD = '''import sys,json,time
 json.loads(sys.stdin.readline())
 for line in sys.stdin:
  request=json.loads(line)
+ if request.get("operation")=="check_health":
+  checks={"internet":{"status":"ok","target":"https://github.com/","detail":"HTTP 200"}}
+  if request.get("nas_path"):
+   checks["nas"]={"status":"failed","target":request["nas_path"],"detail":"目录读取超时"}
+  print(json.dumps({"operation":"check_health","checks":checks}),flush=True)
+  continue
  if request.get("previous")==["hang"]:time.sleep(15)
  if request.get("previous")==["drop"]:sys.exit(1)
  print(json.dumps({"tasks":[],"gpus":[],"echo":request.get("previous")}),flush=True)
@@ -52,6 +58,18 @@ class PersistentSSHTest(unittest.TestCase):
         self.assertIsNotNone(process.poll())
         self.assertIsNone(self.connection.process)
         with self.assertRaises(OSError):self.connection.collect()
+
+    def test_health_check_reuses_the_sampling_pipe_and_counts_no_training_sample(self):
+        connection = TrainingConnection(replace(self.server, nas_path="/mnt/共享空间"))
+        self.addCleanup(connection.close)
+        connection.collect()
+        pid = connection.process.pid
+        checks = connection.check_health()
+        self.assertEqual(checks["internet"]["status"], "ok")
+        self.assertEqual(checks["nas"]["target"], "/mnt/共享空间")
+        self.assertEqual(checks["nas"]["status"], "failed")
+        self.assertEqual((connection.process.pid, connection.attempts, connection.samples), (pid, 1, 1))
+        self.assertEqual(connection.collect(["fresh"])["echo"], ["fresh"])
 
     def test_remote_disconnect_is_not_retried_inside_sample(self):
         self.connection.collect()

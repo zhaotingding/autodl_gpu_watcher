@@ -11,6 +11,7 @@ if os.name == "posix":
 import re
 import stat
 import subprocess
+import sys
 import time
 
 
@@ -256,9 +257,123 @@ def public_gpu_processes(gpus, apps, container, boot_time, ticks):  # 其他用�
         rows.append(row)
     return rows
 
-def collect(request):  # 整次远端请求仅扫描本人进程和已关联日志，无写入、信号或GPU计算。
+_INTERNET_TARGET = "https://github.com/"
+_HEALTH_TIMEOUT = 5
+
+# 子进程隔离 DNS 和 NAS 内核 I/O，保证探针主进程始终能在时限内回报。
+_HEALTH_WORKER = r'''
+import errno
+import hashlib
+import http.client
+import json
+import os
+import socket
+import ssl
+import sys
+from urllib.parse import urlsplit
+
+
+def internet(target, timeout):
+    url = urlsplit(target)
+    connection = http.client.HTTPSConnection(url.hostname, timeout=timeout)
+    try:
+        connection.request("HEAD", url.path or "/", headers={"User-Agent": "AutoDL-Watcher"})
+        status = connection.getresponse().status
+        return ("ok" if 200 <= status < 400 else "failed"), f"HTTPS HEAD 返回 HTTP {status}"
+    finally:
+        connection.close()
+
+
+def mount_type(mount_id, lines):
+    for line in lines:
+        left, _, right = line.partition(" - ")
+        if left.split(maxsplit=1)[0] == mount_id:
+            return right.split()[0]
+    return ""
+
+
+def nas(target):
+    # 内核持有此抽象 socket 的名字。挂载卡在不可中断 I/O 时，即使重连也不堆积同路径读任务。
+    name = hashlib.sha256(os.fsencode(os.path.normpath(target))).hexdigest()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as guard:
+        try:
+            guard.bind(f"\0autodl-watcher-nas-{os.getuid()}-{name}")
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                return "failed", "上一次 NAS 目录读取尚未退出"
+            raise
+        # 打开目录触发可能存在的 autofs，使用文件描述符的挂载 ID 核对实际文件系统。
+        fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with os.scandir(fd) as entries:
+                next(entries, None)  # 验证目录可读，目录内容不回传。
+            with open(f"/proc/self/fdinfo/{fd}", encoding="utf-8") as info:
+                mount_id = next((line.split()[1] for line in info if line.startswith("mnt_id:")), "")
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+                filesystem = mount_type(mount_id, mounts)
+        finally:
+            os.close(fd)
+        if filesystem not in {"cifs", "smb3", "smbfs", "nfs", "nfs4"}:
+            return "failed", f"目录可读，实际文件系统为 {filesystem or '未知'}，未确认 CIFS/SMB/NFS 挂载"
+        return "ok", f"{filesystem} 共享目录可读"
+
+
+if __name__ == "__main__":
+    kind, target, timeout = sys.argv[1:]
+    try:
+        status, detail = internet(target, float(timeout)) if kind == "internet" else nas(target)
+    except socket.gaierror:
+        status, detail = "failed", "目标域名解析失败"
+    except ssl.SSLError:
+        status, detail = "failed", "TLS 握手或证书验证失败"
+    except TimeoutError:
+        status, detail = "failed", "服务器响应超时"
+    except FileNotFoundError:
+        status, detail = "failed", "目录不存在或共享尚未挂载"
+    except PermissionError:
+        status, detail = "failed", "当前 SSH 用户没有读取权限"
+    except (OSError, http.client.HTTPException) as exc:
+        status, detail = "failed", (getattr(exc, "strerror", None) or type(exc).__name__)
+    print(json.dumps({"status": status, "detail": detail[:200]}))
+'''
+
+
+def check_health(nas_path):
+    targets = {"internet": _INTERNET_TARGET}
+    if nas_path:
+        targets["nas"] = nas_path
+    probes, results = {}, {}
+    deadline = time.monotonic() + _HEALTH_TIMEOUT
+    # 两项探测共享一个时限。NAS 无响应时仍可报告外网结果。
+    for kind, target in targets.items():
+        try:
+            probes[kind] = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", _HEALTH_WORKER, kind, target, str(_HEALTH_TIMEOUT)],
+                cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                encoding="utf-8",
+            )
+        except OSError:
+            results[kind] = {"target": target, "status": "failed", "detail": "无法创建远端检查进程"}
+    for kind, process in probes.items():
+        try:
+            output, _ = process.communicate(timeout=max(0.01, deadline - time.monotonic()))
+            result = json.loads(output)
+        except subprocess.TimeoutExpired:
+            # 硬挂载 I/O 可能暂时无法终止。发出结束信号后立即返回，不等待内核释放。
+            process.kill()
+            process.stdout.close()
+            result = {"status": "failed", "detail": f"{_HEALTH_TIMEOUT} 秒内未取得结果"}
+        except ValueError:
+            result = {"status": "failed", "detail": "远端检查进程未返回结果"}
+        results[kind] = {"target": targets[kind], **result}
+    return {"operation": "check_health", "checks": results}
+
+
+def collect(request):  # 只读命令分派。健康检查不会扫描进程、日志或 GPU。
     if request.get("operation") == "read_log":
         return read_training_log(request)  # 用户手动读取日志不重复扫描GPU，也不另开SSH。
+    if request.get("operation") == "check_health":
+        return check_health(request.get("nas_path", ""))
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     boot_time = int(next(line.split()[1] for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime ")))
     ticks = os.sysconf("SC_CLK_TCK")

@@ -574,6 +574,33 @@ tr.server-row td{
 .gpu-details dt,.training-evidence{color:var(--muted)}
 .gpu-details dd{margin:0}
 .training-evidence{margin:6px 0 12px}
+.training-overview{
+  display:grid;
+  grid-template-columns:minmax(310px,375px) minmax(270px,1fr) auto;
+  gap:14px;
+  align-items:start;
+  margin-bottom:14px
+}
+.training-overview .toolbar{margin-bottom:10px}
+.training-settings{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
+.training-health{
+  padding:10px 12px;
+  background:var(--surface);
+  border:1px solid var(--line);
+  border-radius:9px;
+  min-width:0
+}
+.health-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.health-heading button{padding:4px 9px}
+.health-items{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+.health-item{padding:7px 9px;background:var(--field);border-radius:5px;min-width:0}
+.health-target{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px}
+.health-time{font-size:11px;margin:6px 0 0}
+@media(max-width:1060px){
+  .training-overview{grid-template-columns:minmax(0,1fr) auto}
+  .training-settings{grid-column:2;grid-row:1}
+  .training-health{grid-column:1/-1}
+}
 .full-logs .terminal{height:calc(100vh - 250px);max-height:none}
 .settings-search{display:flex;align-items:center;gap:10px;margin-bottom:10px}
 .settings-search input{width:min(100%,320px)}

@@ -2,7 +2,7 @@ import queue
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from autodl_watcher.training_config import TrainingServer
 from autodl_watcher.training_tracker import TrainingTracker
@@ -56,6 +56,94 @@ class BackgroundTrainingTest(unittest.TestCase):
         self.assertNotIn(main_thread, parsed_threads)
         self.assertEqual(applied_threads, [main_thread])
         self.assertEqual(self.service.snapshot("s")["cards"][0]["progress"]["step"], 2696)
+
+    def test_manual_health_uses_a_temporary_connection_and_keeps_last_failure_after_recovery(self):
+        invalid = {"internet": {"status": "failed", "target": "https://github.com/", "detail": "TLS 验证失败"}}
+        recovered = {"internet": {"status": "ok", "target": "https://github.com/", "detail": "HTTP 200"}}
+        dedicated = Mock(server=self.server)
+        dedicated.check_health.side_effect = [invalid, recovered, OSError("SSH 无法认证")]
+        with patch("autodl_watcher.training_service.TrainingConnection", return_value=dedicated):
+            for expected in (invalid, recovered, {}):
+                self.service.check_health("s")
+                wait_training(self.service)
+                self.assertEqual(self.service.health("s")["last"]["checks"], expected)
+                self.assertFalse(self.service.status("s")["active"])
+                self.assertEqual(self.service.status("s")["samples"], 0)
+                self.assertIsNone(self.service.snapshot("s"))
+                if expected is recovered:
+                    self.assertEqual(self.service.health("s")["failure"]["checks"], invalid)
+        self.assertEqual(self.service.health("s")["failure"]["error"], "SSH 无法认证")
+        self.assertEqual(dedicated.close.call_count, 3)
+        dedicated.collect.assert_not_called()
+
+    def test_automatic_health_is_available_before_training_reads_finish_and_is_rate_limited(self):
+        self.service.check_server_health = True
+        self.service.start("s", 1)
+        connection = self.service.states["s"]["connection"]
+        entered, release = threading.Event(), threading.Event()
+        checks = {"internet": {"status": "failed", "target": "https://github.com/", "detail": "超时"}}
+
+        def sample(previous):
+            entered.set()
+            release.wait(2)
+            return snapshot()
+
+        with patch.object(connection, "check_health", return_value=checks) as check, \
+             patch.object(connection, "collect", side_effect=sample) as collect, \
+             patch("autodl_watcher.training_service.time.monotonic", return_value=100) as now:
+            self.service.tick()
+            try:
+                self.assertTrue(entered.wait(1))
+                kind, value = self.service.events.get(timeout=1)
+                self.assertEqual(kind, "training")
+                self.service.receive(value)
+                self.assertEqual(self.service.health("s")["last"]["checks"], checks)
+                self.assertTrue(self.service.status("s")["busy"])
+                with self.assertRaisesRegex(ValueError, "稍后"):
+                    self.service.check_health("s")
+            finally:
+                release.set()
+                wait_training(self.service)
+            now.return_value = 102
+            self.service.tick()
+            wait_training(self.service)
+        check.assert_called_once()
+        self.assertEqual(collect.call_count, 2)
+
+    def test_failed_automatic_health_does_not_dial_the_same_host_again_in_that_cycle(self):
+        self.service.check_server_health = True
+        self.service.start("s", 1)
+        connection = self.service.states["s"]["connection"]
+        with patch.object(connection, "check_health", side_effect=OSError("SSH 连接中断")) as check, \
+             patch.object(connection, "collect") as collect:
+            self.service.tick()
+            wait_training(self.service)
+        check.assert_called_once()
+        collect.assert_not_called()
+        self.assertEqual(self.service.status("s")["failures"], 1)
+        self.assertEqual(self.service.health("s")["last"]["checks"], {})
+        self.assertEqual(self.service.health("s")["failure"]["error"], "SSH 连接中断")
+
+    def test_stopping_closes_the_temporary_connection_and_ignores_its_late_result(self):
+        entered, closed = threading.Event(), threading.Event()
+        connection = Mock(server=self.server)
+
+        def check():
+            entered.set()
+            closed.wait(2)
+            return {"internet": {"status": "failed", "target": "https://github.com/", "detail": "超时"}}
+
+        connection.check_health.side_effect = check
+        connection.close.side_effect = closed.set
+        with patch("autodl_watcher.training_service.TrainingConnection", return_value=connection):
+            self.service.check_health("s")
+            self.assertTrue(entered.wait(1))
+            self.service.stop("s")
+            self.assertTrue(closed.wait(1))
+            wait_training(self.service)
+        self.assertIsNone(self.service.health("s")["last"])
+        self.assertIsNone(self.service.health("s")["failure"])
+        self.assertFalse(self.service.health("s")["checking"])
 
     def test_stop_during_parse_discards_tracker_changes_and_old_error(self):
         state = self.service.states["s"]

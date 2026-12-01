@@ -147,6 +147,7 @@ class DesktopBackendTest(unittest.TestCase):
         training = self.backend.training
         connection = training.states["ssh"]["connection"]
         with patch.object(connection, "collect", return_value=ssh_sample(SOURCE)) as ssh, \
+                patch.object(connection, "check_health", return_value={}), \
              patch.object(self.backend.ai, "analyzer", return_value={"profile": RESULT}) as ai, \
              patch.object(self.backend, "_launch") as platform:
             training.tick()

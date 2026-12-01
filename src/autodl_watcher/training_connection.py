@@ -103,6 +103,19 @@ class TrainingConnection:  # 每个训练监控保留自己的SSH进程；不借
             self.samples += 1
             return payload
 
+    def check_health(self):
+        with self._request:
+            payload = self._exchange({"operation": "check_health", "nas_path": self.server.nas_path})
+            checks = payload.get("checks")
+            expected = {"internet", "nas"} if self.server.nas_path else {"internet"}
+            if payload.get("operation") != "check_health" or not isinstance(checks, dict) or set(checks) != expected or any(
+                    not isinstance(check, dict) or check.get("status") not in {"ok", "failed"}
+                    or not isinstance(check.get("target"), str) or not isinstance(check.get("detail"), str)
+                    for check in checks.values()):
+                self._discard()
+                raise ValueError("服务器连通性检查响应格式错误")
+            return checks
+
     def read_log(self, card):
         if not self._log_preview.acquire(blocking=False):
             raise ValueError("此服务器已有原日志读取，请等待完成后重试")

@@ -14,4 +14,6 @@ description: 维护本项目 SSH 只读采集、训练任务识别、PID与显�
 5. 默认Electron由`desktop_backend.py`驱动服务并返回快照，`renderer.js`展示；固定、临时打开、收起和普通切页不启动／停止采样。用户明确请求原日志时可走独立只读日志入口，不将其混为周期采样。旧Tk布局和窗口测试仅在`--legacy-tk`适用。
 6. 按变更使用任务／解析、`test_training_service.py`、`test_training_pins.py`相关用例；Electron再走后台与`electron_smoke.cjs`，旧Tk才用`test_training_window.py`。AI规则另匹配[专用规则技能](../autodl-ai-rules/SKILL.md)，普通查看不加载收费生成流程。
 
+外网／NAS 指示与故障报告按需读[服务器连通性检查](references/training-and-ssh.md#服务器连通性检查)。
+
 业务基线与旧实测见[重构开发规范](../../../docs/重构开发规范.md)及[验收记录](../../../docs/重构验收记录.md)。源码核对、离线回归、真实SSH观察分别报告。
