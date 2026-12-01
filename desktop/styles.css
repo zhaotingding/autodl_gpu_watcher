@@ -663,7 +663,7 @@ tr.server-row td{
 .health-heading button{padding:4px 9px}
 .health-items{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
 .health-item{padding:7px 9px;background:var(--field);border-radius:5px;min-width:0}
-.health-target{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px}
+.health-target{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px}
 .health-time{font-size:11px;margin:6px 0 0}
 @media(max-width:1060px){
   .training-overview{grid-template-columns:minmax(0,1fr) auto}

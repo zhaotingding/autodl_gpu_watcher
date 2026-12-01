@@ -241,11 +241,14 @@ async function run() {
     await evaluate("const u=document.querySelector('#monitor-user');u.value='跨页草稿';u.dispatchEvent(new Event('input',{bubbles:true}))")
     await evaluate("document.querySelector('[data-settings=servers]').click()")
     await wait(() => evaluate("!!document.querySelector('#server-form')"), '服务器设置未打开。')
-    await evaluate("(() => { document.querySelector('#server-name').value='隔离服务器'; document.querySelector('#server-alias').value='example-fixture'; document.querySelector('#server-nas-path').value='/mnt/fixture'; document.querySelector('#server-pinned').checked=true; document.querySelector('#server-form').requestSubmit(); })()")
+    assert.equal(await evaluate("document.querySelector('#server-internet-url').value"), 'https://github.com/')
+    await evaluate("(() => { document.querySelector('#server-name').value='隔离服务器'; document.querySelector('#server-alias').value='example-fixture'; document.querySelector('#server-internet-url').value='https://pypi.org/'; document.querySelector('#server-nas-path').value='/mnt/fixture'; document.querySelector('#server-pinned').checked=true; document.querySelector('#server-form').requestSubmit(); })()")
     await wait(() => evaluate("window.watcher.invoke('snapshot').then(s=>s.servers.length===1 && s.servers[0].pinned)"), '服务器表单未保存。')
     const server = (await evaluate("window.watcher.invoke('snapshot')")).servers[0]
     assert.ok(server.id)
     assert.equal(server.nas_path, '/mnt/fixture')
+    assert.equal(server.internet_url, 'https://pypi.org/')
+    assert.match(await fs.readFile(path.join(isolated, '.ui/servers.yaml'), 'utf8'), /internet_url: https:\/\/pypi\.org\//)
     state = await evaluate("window.watcher.invoke('snapshot')")
     assert.equal(state.servers.length, 1)
     assert.equal(state.servers[0].pinned, true)
@@ -254,6 +257,7 @@ async function run() {
     await evaluate(`document.querySelector('[data-page="server:${server.id}"]').click()`)
     await wait(() => evaluate("!!document.querySelector('[data-action=training-start]')"), '独立训练页面未打开。')
     assert.match(await evaluate("document.querySelector('[data-health=nas]').textContent"), /待检查/)
+    assert.equal(await evaluate("document.querySelector('[data-health=internet] .health-target').textContent"), 'https://pypi.org/')
     assert.equal(await evaluate("document.querySelector('[data-action=training-health-report]').disabled"), true)
     await evaluate("document.querySelector('[data-action=server-settings]').click()")
     await wait(() => evaluate("!!document.querySelector('#server-pinned')"), '连接设置入口未打开。')
@@ -340,11 +344,11 @@ async function run() {
         server.name='隔离服务器 · 合成展示'
         server.pinned=true
         server.status={active:true,busy:false,closing:false,interval:120,samples:18,attempts:1,last_sample_at:now}
-        const health = {checked_at:now,ssh_alias:'example-fixture',nas_path:'/mnt/fixture',error:'',checks:{
-          internet:{status:'ok',target:'https://github.com/',detail:'HTTPS HEAD 返回 HTTP 200'},
+        const health = {checked_at:now,ssh_alias:'example-fixture',internet_url:server.internet_url,nas_path:'/mnt/fixture',error:'',checks:{
+          internet:{status:'ok',target:server.internet_url,detail:'HTTPS HEAD 返回 HTTP 200'},
           nas:{status:'failed',target:'/mnt/fixture',detail:'5 秒内未取得结果'},
         }}
-        server.health={nas_path:health.nas_path,last:health,failure:health,checking:false}
+        server.health={internet_url:server.internet_url,nas_path:health.nas_path,last:health,failure:health,checking:false}
         server.snapshot={received_at:now,user:'fixture',gpus:[{index:0,memory_used:23593,memory_total:32768,util:98,temperature:66}],
           gpu_processes:[{gpu_index:0,pid:5120,user:'fixture',memory_used:22000,process:'experiment.py',config:'示例实验',started_at:now-7200}],
           cards:[{key:'fixture-task',name:'重构展示实验',pid:5120,user:'fixture',alive:true,level:'success',status:'正在训练',
@@ -395,10 +399,24 @@ async function run() {
       assert.equal(await evaluate("document.querySelector('#detail-dialog').open"), true)
       const report = await evaluate("document.querySelector('#dialog-content').textContent")
       assert.match(report, /example-fixture/)
+      assert.match(report, /https:\/\/pypi\.org\//)
       assert.match(report, /\/mnt\/fixture/)
       assert.match(report, /5 秒内未取得结果/)
       await capture('health-report.png')
       await evaluate("document.querySelector('#dialog-close').click()")
+      const changedTarget = await evaluate(`(() => {
+        const server = state.snapshot.servers[0]
+        server.health.internet_url = 'https://new.example/health'
+        render()
+        const lamp = document.querySelector('[data-health=internet]')
+        return [lamp.textContent, lamp.classList.contains('success')]
+      })()`)
+      assert.match(changedTarget[0], /待检查/)
+      assert.match(changedTarget[0], /https:\/\/new\.example\/health/)
+      assert.equal(changedTarget[1], false)
+      await evaluate("document.querySelector('[data-action=training-health-report]').click()")
+      assert.match(await evaluate("document.querySelector('#dialog-content').textContent"), /https:\/\/pypi\.org\//)
+      await evaluate("document.querySelector('#dialog-close').click();state.snapshot.servers[0].health.internet_url=state.snapshot.servers[0].internet_url")
       await evaluate("state.snapshot.theme='light'; applyTheme('light'); state.renderingKey=''; render()")
       await capture('training-light.png')
       await evaluate("state.snapshot.theme='dark'; applyTheme('dark'); state.settingsTab='monitor'; showFixturePage('settings')")

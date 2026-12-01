@@ -152,17 +152,18 @@ class GlobalSettings(tk.Toplevel):
             child.destroy()  # 切换编辑对象时释放前一份表单，不积累输入控件。
         values = {}
         fields = [("name", "显示名称"), ("ssh_alias", "SSH别名（用户.ssh/config）"), ("python", "远程Python路径"),
-                  ("project", "项目目录（可选，绝对路径）"), ("scripts", "脚本名/通配符（默认另识别tmux/日志）"), ("stalled_minutes", "无进展提醒（分钟）")]
+                  ("project", "项目目录（可选，绝对路径）"), ("scripts", "脚本名/通配符（默认另识别tmux/日志）"),
+                  ("stalled_minutes", "无进展提醒（分钟）"), ("internet_url", "外网探测网址")]
         for row, (key, label) in enumerate(fields):
             ThemeLabel(form, text=label).grid(row=row, column=0, sticky="w", pady=4)
             values[key] = tk.StringVar(value=str(getattr(server, key)))  # 仅编辑本次表单，不直接改活动服务配置。
             ttk.Entry(form, textvariable=values[key], width=42).grid(row=row, column=1, sticky="ew", pady=4)
         pinned = tk.BooleanVar(value=server.pinned)
         pin_check = ttk.Checkbutton(form, text="固定到顶部标签（点击即保存）", variable=pinned, style="Watcher.TCheckbutton")
-        pin_check.grid(row=6, column=0, columnspan=2, sticky="w", pady=4)
-        ThemeLabel(form, text="已有服务器的固定选项点击立即保存；新服务器先保存连接。\n固定、收起不停止监控；SSH连接修改仍需点击“保存连接”，下次启动生效。\n使用已有SSH密钥和已核验主机；首次连接先确认SSH可用。", wraplength=570).grid(row=7, column=0, columnspan=2, sticky="w", pady=8)
+        pin_check.grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=4)
+        ThemeLabel(form, text="已有服务器的固定选项点击立即保存；新服务器先保存连接。\n固定、收起不停止监控；SSH连接修改仍需点击“保存连接”，下次启动生效。\n使用已有SSH密钥和已核验主机；首次连接先确认SSH可用。", wraplength=570).grid(row=len(fields) + 1, column=0, columnspan=2, sticky="w", pady=8)
         reason = ThemeLabel(form, foreground="#b42318", wraplength=570)
-        reason.grid(row=8, column=0, columnspan=2, sticky="w")
+        reason.grid(row=len(fields) + 2, column=0, columnspan=2, sticky="w")
         def pin_changed():
             current = next((item for item in self.app.servers if item.id == server.id), None)
             if current is None:
@@ -186,7 +187,7 @@ class GlobalSettings(tk.Toplevel):
             except (ValueError, OSError) as exc:
                 reason.configure(text=str(exc), foreground="#b42318")  # 校验或写入失败留在当前表单供修改。
         actions = ttk.Frame(form)
-        actions.grid(row=9, column=0, columnspan=2, sticky="e", pady=8)
+        actions.grid(row=len(fields) + 3, column=0, columnspan=2, sticky="e", pady=8)
         if any(item.id == server.id for item in self.app.servers):
             ttk.Button(actions, text="打开训练页", command=lambda: self.app.open_training(server.id)).pack(side="left", padx=4)
         ttk.Button(actions, text="保存连接", command=apply).pack(side="left", padx=4)

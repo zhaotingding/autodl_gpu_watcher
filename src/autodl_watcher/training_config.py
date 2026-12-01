@@ -5,11 +5,28 @@ from dataclasses import asdict, dataclass
 import math
 from pathlib import PurePosixPath
 import re
+from urllib.parse import urlsplit
 
 from .yaml_settings import read_settings, settings_source, write_settings
 
 
 DEFAULT_SCRIPTS = "train.py,trainer.py,train_*.py"
+DEFAULT_INTERNET_URL = "https://github.com/"
+
+
+def validate_internet_url(value):
+    message = "外网探测网址须为完整的 HTTP 或 HTTPS 地址，可带端口、路径和查询参数，请去掉空格、账号密码和 # 片段"
+    if not isinstance(value, str) or not value or not value.isprintable() or any(c.isspace() for c in value):
+        raise ValueError(message)
+    try:
+        url = urlsplit(value)
+        port = url.port  # 读取时会校验端口格式和范围。
+    except ValueError as exc:
+        raise ValueError(message) from exc
+    if (url.scheme not in {"http", "https"} or not url.hostname or port == 0 or "\\" in url.netloc
+            or url.username is not None or "#" in value):
+        raise ValueError(message)
+    return value
 
 
 @dataclass(frozen=True)
@@ -24,6 +41,7 @@ class TrainingServer:  # SSH凭据仍由用户的OpenSSH管理，本地配置只
     stalled_minutes: float = 120
     pinned: bool = False  # 新服务器由用户选择是否固定到主窗口标签，不按名称预设。
     nas_path: str = ""  # 此 SSH 用户下的共享目录。留空时只检查外网。
+    internet_url: str = DEFAULT_INTERNET_URL
 
     def validate(self):
         if not self.id or not self.name.strip() or not re.fullmatch(r"[\w.@:-]+", self.ssh_alias) or self.ssh_alias.startswith("-"):
@@ -35,6 +53,7 @@ class TrainingServer:  # SSH凭据仍由用户的OpenSSH管理，本地配置只
         if not isinstance(self.nas_path, str) or (self.nas_path and (
                 not PurePosixPath(self.nas_path).is_absolute() or not self.nas_path.isprintable())):
             raise ValueError("NAS 目录须为远程 Linux 绝对路径，留空则跳过 NAS 检查")
+        validate_internet_url(self.internet_url)
         if self.entry and not re.fullmatch(r"autodl-\d+-\d+", self.entry):
             raise ValueError("AutoDL入口应为autodl-203-1这样的编号")
         if not self.scripts.strip() or not math.isfinite(float(self.stalled_minutes)) or float(self.stalled_minutes) <= 0:

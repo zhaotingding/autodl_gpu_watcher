@@ -1,7 +1,7 @@
 """每台服务器的单轮调度、后台解析和受控收尾；不依赖 Tk。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import threading
 import time
@@ -86,7 +86,8 @@ class TrainingService:
 
     def health(self, server_id):
         state = self.states[server_id]
-        return {"checking": state["checking_health"], "last": state["health"],
+        return {"checking": state["checking_url"] is not None, "last": state["health"],
+                "internet_url": state["checking_url"] or state["server"].internet_url,
                 "failure": state["health_failure"], "nas_path": state["server"].nas_path}
 
     def stopping(self, server_id):
@@ -95,6 +96,11 @@ class TrainingService:
 
     def register(self, server):
         state = self.states.get(server.id)
+        if state and state["server"].internet_url != server.internet_url and replace(
+                state["server"], internet_url=server.internet_url, pinned=server.pinned) == server:
+            # 单独换探测网址无需重连 SSH，保留训练结果和原网址的失败报告。
+            state.update(server=server, pending=None)
+            return
         if state and (state["active"] or state["busy"] or self._closing(state)):
             state["pending"] = server if server != state["server"] else None
             return
@@ -104,7 +110,7 @@ class TrainingService:
                                       active=False, busy=False, generation=(state["generation"] + 1 if state else 0),
                                       due=0, interval=60, snapshot=None, pending=None, reparse_pending=False,
                                       connection=TrainingConnection(server), failures=0, close_thread=None,
-                                      health=None, health_failure=None, checking_health=False, health_due=0, health_connection=None)
+                                      health=None, health_failure=None, checking_url=None, health_due=0, health_connection=None)
 
     def rule_entry(self, server, task):
         assistant = getattr(self, "ai", None)
@@ -150,9 +156,10 @@ class TrainingService:
         # 监控已停止时，使用仅属于此检查的连接，不改训练计数，也不开始训练采样。
         temporary = not state["active"]
         connection = TrainingConnection(state["server"]) if temporary else state["connection"]
-        state.update(busy=True, checking_health=True, health_due=time.monotonic() + HEALTH_MIN_INTERVAL,
+        url = state["server"].internet_url
+        state.update(busy=True, checking_url=url, health_due=time.monotonic() + HEALTH_MIN_INTERVAL,
                      health_connection=connection if temporary else None)
-        threading.Thread(target=self._collect_health, args=(server_id, state["generation"], connection),
+        threading.Thread(target=self._collect_health, args=(server_id, state["generation"], connection, url),
                          kwargs={"standalone": True, "temporary": temporary}, daemon=True).start()
 
     @staticmethod
@@ -181,7 +188,7 @@ class TrainingService:
 
     def stop(self, server_id):
         state = self.states[server_id]
-        state.update(active=False, generation=state["generation"] + 1, reparse_pending=False, checking_health=False)
+        state.update(active=False, generation=state["generation"] + 1, reparse_pending=False, checking_url=None)
         self._close_connection(server_id, state)  # terminate/wait 只在收尾线程执行，按钮立即返回。
 
     def tick(self):
@@ -190,13 +197,13 @@ class TrainingService:
         now = time.monotonic()
         for server_id, state in self.states.items():
             if state["active"] and not state["busy"] and now >= state["due"]:
-                check_health = self.check_server_health and now >= state["health_due"]
-                state.update(busy=True, due=now + state["interval"], checking_health=check_health)
-                if check_health:
+                url = state["server"].internet_url if self.check_server_health and now >= state["health_due"] else None
+                state.update(busy=True, due=now + state["interval"], checking_url=url)
+                if url:
                     state["health_due"] = now + HEALTH_MIN_INTERVAL
                 threading.Thread(target=self._collect,
                                  args=(server_id, state["generation"], state["tracker"], state["connection"]),
-                                 kwargs={"check_health": check_health}, daemon=True).start()
+                                 kwargs={"health_url": url}, daemon=True).start()
 
     @staticmethod
     def _parsed(tracker, result, reparse=False):
@@ -206,10 +213,10 @@ class TrainingService:
             snapshot.update(received_at=result["received_at"], error=result.get("error", ""))
         return TrainingResult(snapshot, tracker, reparse)
 
-    def _collect_health(self, server_id, generation, connection, *, standalone=False, temporary=False):
+    def _collect_health(self, server_id, generation, connection, internet_url, *, standalone=False, temporary=False):
         checks, error = {}, ""
         try:
-            checks = connection.check_health()
+            checks = connection.check_health(internet_url)
         except Exception as exc:
             error = str(exc)[:240] or type(exc).__name__
         if temporary:
@@ -218,14 +225,14 @@ class TrainingService:
             except Exception as exc:
                 error = error or f"临时 SSH 连接收尾失败：{str(exc)[:200]}"
         report = {"checked_at": time.time(), "ssh_alias": connection.server.ssh_alias,
-                  "nas_path": connection.server.nas_path, "checks": checks, "error": error}
+                  "internet_url": internet_url, "nas_path": connection.server.nas_path, "checks": checks, "error": error}
         self.events.put(("training", (server_id, generation, HealthChecked(report, standalone), "")))
         return error
 
-    def _collect(self, server_id, generation, tracker, connection, *, check_health=False):
-        if check_health:
+    def _collect(self, server_id, generation, tracker, connection, *, health_url=None):
+        if health_url:
             # 先接收连通性结果。即使后续训练日志位于掉线的 NAS，指示灯也可及时更新。
-            error = self._collect_health(server_id, generation, connection)
+            error = self._collect_health(server_id, generation, connection, health_url)
             if error:
                 self.events.put(("training", (server_id, generation, None, error)))
                 return  # SSH 本轮失败，交给原有退避。不要在同一轮再拨一次。
@@ -256,7 +263,7 @@ class TrainingService:
             if result.standalone:
                 state.update(busy=False, health_connection=None)
             if generation == state["generation"]:
-                state.update(checking_health=False, health=result.report)
+                state.update(checking_url=None, health=result.report)
                 if result.report["error"] or any(check["status"] == "failed" for check in result.report["checks"].values()):
                     state["health_failure"] = result.report
             self._run_pending_reparse(server_id, state)

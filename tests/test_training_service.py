@@ -1,4 +1,5 @@
 import queue
+from dataclasses import replace
 import threading
 import time
 import unittest
@@ -128,10 +129,10 @@ class BackgroundTrainingTest(unittest.TestCase):
         entered, closed = threading.Event(), threading.Event()
         connection = Mock(server=self.server)
 
-        def check():
+        def check(url):
             entered.set()
             closed.wait(2)
-            return {"internet": {"status": "failed", "target": "https://github.com/", "detail": "超时"}}
+            return {"internet": {"status": "failed", "target": url, "detail": "超时"}}
 
         connection.check_health.side_effect = check
         connection.close.side_effect = closed.set
@@ -144,6 +145,35 @@ class BackgroundTrainingTest(unittest.TestCase):
         self.assertIsNone(self.service.health("s")["last"])
         self.assertIsNone(self.service.health("s")["failure"])
         self.assertFalse(self.service.health("s")["checking"])
+
+    def test_changing_only_the_url_during_a_check_preserves_the_connection_and_failure_target(self):
+        self.service.start("s", 60)
+        connection = self.service.states["s"]["connection"]
+        old = self.server.internet_url
+        new = "https://pypi.org/"
+        entered, release = threading.Event(), threading.Event()
+        def check(url):
+            if url == old:
+                entered.set()
+                release.wait(2)
+                return {"internet": {"target": url, "status": "failed", "detail": "TLS 握手超时"}}
+            return {"internet": {"target": url, "status": "ok", "detail": "HTTP 200"}}
+        with patch.object(connection, "check_health", side_effect=check) as probe:
+            self.service.check_health("s")
+            try:
+                self.assertTrue(entered.wait(1))
+                self.service.register(replace(self.server, internet_url=new))
+                self.assertEqual(self.service.health("s")["internet_url"], old)
+            finally:
+                release.set()
+                wait_training(self.service)
+            self.assertEqual(self.service.health("s")["internet_url"], new)
+            self.service.check_health("s")
+            wait_training(self.service)
+            self.assertEqual([call.args[0] for call in probe.call_args_list], [old, new])
+        self.assertIs(self.service.states["s"]["connection"], connection)
+        self.assertEqual(self.service.health("s")["failure"]["internet_url"], old)
+        self.assertEqual(self.service.health("s")["last"]["internet_url"], new)
 
     def test_stop_during_parse_discards_tracker_changes_and_old_error(self):
         state = self.service.states["s"]

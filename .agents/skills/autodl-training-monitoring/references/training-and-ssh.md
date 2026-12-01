@@ -35,7 +35,9 @@ Q10曾出现旧PID已退出、新PID在tmux继续写同一追加日志；不能�
 
 默认 Electron 训练页通过同一 SSH 采样连接先取连通性结果，再读训练日志。两次自动检查至少间隔 60 秒。用户主动检查时复用活动连接，监控已停时只建立一次短时会话。切页、刷新快照和打开报告均只读缓存。关闭应用或停止采样要回收本实例的会话，过时检查结果按原代次丢弃。
 
-外网用远端直连 HTTPS HEAD 检查 GitHub。NAS 使用当前服务器保存的 Linux 共享目录，打开目录后用文件描述符挂载 ID 校验实际 CIFS／SMB 或 NFS 文件系统。两项在独立远端子进程内并行运行，5 秒时限后返回已取得结果。硬挂载 I/O 如尚未退出，同用户同路径的检查互斥，避免反复留下阻塞读进程。SSH 失败时两项都未测到，当前会话内保留最近一次失败报告。
+外网通过服务器默认网络，对该服务器个人配置的 `internet_url` 发一次 HTTP／HTTPS HEAD。旧配置和缺网址的旧探针请求沿用 GitHub 主页。只改网址时复用已有 SSH 会话，在调度每次检查时固定 URL。灯只使用与该目标匹配的结果，失败报告保留发生时的目标与原因。网络进程在 DNS、TCP、TLS、HTTP 各阶段回报进度，父进程到达 5 秒总时限时使用已知阶段。验证见 `test_server_health.py`、`test_training_service.py` 与 `electron_smoke.cjs`。
+
+NAS 使用当前服务器保存的 Linux 共享目录，打开目录后用文件描述符挂载 ID 校验实际 CIFS／SMB 或 NFS 文件系统。两项检查在独立子进程内并行运行。硬挂载 I/O 如尚未退出，同用户同路径的检查互斥。SSH 失败时两项都未测到。
 
 2026-12-01 实测已登记的 4090 会话，CIFS 共享目录可读，GitHub 直连探测 5 秒超时。只启动了一次检查连接，训练采样计数为零。行为回归见 tests/test_server_health.py、tests/test_training_service.py、tests/test_v084.py，窗口和失败报告见 tests/electron_smoke.cjs 的截图验收。
 

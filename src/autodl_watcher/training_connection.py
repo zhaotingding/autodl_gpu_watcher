@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import threading
 
+from .training_config import validate_internet_url
+
 
 def ssh_executable():
     path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/OpenSSH/ssh.exe" if os.name == "nt" else Path(shutil.which("ssh") or "/usr/bin/ssh")
@@ -103,9 +105,10 @@ class TrainingConnection:  # 每个训练监控保留自己的SSH进程；不借
             self.samples += 1
             return payload
 
-    def check_health(self):
+    def check_health(self, internet_url=None):
+        target = validate_internet_url(self.server.internet_url if internet_url is None else internet_url)
         with self._request:
-            payload = self._exchange({"operation": "check_health", "nas_path": self.server.nas_path})
+            payload = self._exchange({"operation": "check_health", "internet_url": target, "nas_path": self.server.nas_path})
             checks = payload.get("checks")
             expected = {"internet", "nas"} if self.server.nas_path else {"internet"}
             if payload.get("operation") != "check_health" or not isinstance(checks, dict) or set(checks) != expected or any(
@@ -114,6 +117,9 @@ class TrainingConnection:  # 每个训练监控保留自己的SSH进程；不借
                     for check in checks.values()):
                 self._discard()
                 raise ValueError("服务器连通性检查响应格式错误")
+            if checks["internet"]["target"] != target:
+                self._discard()
+                raise ValueError("外网探测返回的网址与本次请求不符")
             return checks
 
     def read_log(self, card):

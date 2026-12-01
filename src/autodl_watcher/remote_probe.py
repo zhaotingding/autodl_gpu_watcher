@@ -257,7 +257,6 @@ def public_gpu_processes(gpus, apps, container, boot_time, ticks):  # 其他用�
         rows.append(row)
     return rows
 
-_INTERNET_TARGET = "https://github.com/"
 _HEALTH_TIMEOUT = 5
 
 # 子进程隔离 DNS 和 NAS 内核 I/O，保证探针主进程始终能在时限内回报。
@@ -270,16 +269,68 @@ import os
 import socket
 import ssl
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+
+
+def phase(name):
+    # DNS 或 TLS 卡住时，父进程也能从管道得知最后实际进入的阶段。
+    print(json.dumps(name), flush=True)
+    return name
+
+
+def connect_address(addresses, timeout):
+    last_error = OSError("没有可用的目标地址")
+    for family, kind, protocol, _, address in addresses:
+        sock = None
+        try:
+            sock = socket.socket(family, kind, protocol)
+            sock.settimeout(timeout)
+            sock.connect(address)
+            return sock
+        except OSError as exc:
+            if sock is not None:
+                sock.close()
+            last_error = exc
+    raise last_error
 
 
 def internet(target, timeout):
     url = urlsplit(target)
-    connection = http.client.HTTPSConnection(url.hostname, timeout=timeout)
+    if url.scheme == "https":
+        context = ssl.create_default_context()
+        context.set_alpn_protocols(["http/1.1"])
+        connection = http.client.HTTPSConnection(url.hostname, url.port, timeout=timeout, context=context)
+    elif url.scheme == "http":
+        connection = http.client.HTTPConnection(url.hostname, url.port, timeout=timeout)
+    else:
+        return "failed", "外网探测网址须使用 HTTP 或 HTTPS"
+    stage = phase("DNS 解析")
     try:
-        connection.request("HEAD", url.path or "/", headers={"User-Agent": "AutoDL-Watcher"})
+        addresses = socket.getaddrinfo(connection.host, connection.port, type=socket.SOCK_STREAM)
+        stage = phase("TCP 连接")
+        connection.sock = connect_address(addresses, timeout)
+        if url.scheme == "https":
+            stage = phase("TLS 握手")
+            connection.sock = context.wrap_socket(connection.sock, server_hostname=connection.host)
+        stage = phase("发送 HTTP HEAD")
+        path = quote(url.path or "/", safe="/%:@!$&'()*+,;=")
+        if url.query:
+            path += "?" + quote(url.query, safe="/?%:@!$&'()*+,;=[]")
+        connection.request("HEAD", path, headers={"User-Agent": "AutoDL-Watcher"})
+        stage = phase("读取 HTTP 响应头")
         status = connection.getresponse().status
-        return ("ok" if 200 <= status < 400 else "failed"), f"HTTPS HEAD 返回 HTTP {status}"
+        reason = http.client.responses.get(status, "")
+        return ("ok" if 200 <= status < 400 else "failed"), f"{url.scheme.upper()} HEAD 返回 HTTP {status} {reason}".rstrip()
+    except ssl.SSLCertVerificationError as exc:
+        return "failed", f"TLS 证书验证失败：{exc.verify_message}"
+    except ssl.SSLEOFError:
+        return "failed", f"{stage}期间连接提前关闭（TLS EOF）"
+    except http.client.RemoteDisconnected:
+        return "failed", "连接在返回 HTTP 响应头前关闭"
+    except TimeoutError:
+        return "failed", f"{stage}超时"
+    except (OSError, http.client.HTTPException) as exc:
+        return "failed", f"{stage}失败：{str(exc) or type(exc).__name__}"
     finally:
         connection.close()
 
@@ -322,10 +373,6 @@ if __name__ == "__main__":
     kind, target, timeout = sys.argv[1:]
     try:
         status, detail = internet(target, float(timeout)) if kind == "internet" else nas(target)
-    except socket.gaierror:
-        status, detail = "failed", "目标域名解析失败"
-    except ssl.SSLError:
-        status, detail = "failed", "TLS 握手或证书验证失败"
     except TimeoutError:
         status, detail = "failed", "服务器响应超时"
     except FileNotFoundError:
@@ -338,8 +385,28 @@ if __name__ == "__main__":
 '''
 
 
-def check_health(nas_path):
-    targets = {"internet": _INTERNET_TARGET}
+def _health_outcome(output, timed_out):
+    stage = ""
+    for line in (output or b"").splitlines():
+        try:
+            message = json.loads(line)  # 正常返回是文本，TimeoutExpired 中的部分输出通常是字节。
+        except ValueError:
+            continue
+        if isinstance(message, str):
+            stage = message
+        elif isinstance(message, dict) and message.get("status") in ("ok", "failed") and isinstance(message.get("detail"), str):
+            return {"status": message["status"], "detail": message["detail"]}
+    if timed_out:
+        detail = (f"{stage}超时（本次检查总时限 {_HEALTH_TIMEOUT} 秒）" if stage
+                  else f"{_HEALTH_TIMEOUT} 秒内未取得结果，探针未回报具体阶段")
+    else:
+        detail = f"{stage}期间检查进程退出，未返回结果" if stage else "远端检查进程未返回结果"
+    return {"status": "failed", "detail": detail}
+
+
+def check_health(nas_path, internet_url=None):
+    # 旧版桌面的检查请求没有网址，仍沿用原目标。
+    targets = {"internet": "https://github.com/" if internet_url is None else internet_url}
     if nas_path:
         targets["nas"] = nas_path
     probes, results = {}, {}
@@ -357,14 +424,12 @@ def check_health(nas_path):
     for kind, process in probes.items():
         try:
             output, _ = process.communicate(timeout=max(0.01, deadline - time.monotonic()))
-            result = json.loads(output)
-        except subprocess.TimeoutExpired:
+            result = _health_outcome(output, timed_out=False)
+        except subprocess.TimeoutExpired as exc:
             # 硬挂载 I/O 可能暂时无法终止。发出结束信号后立即返回，不等待内核释放。
             process.kill()
             process.stdout.close()
-            result = {"status": "failed", "detail": f"{_HEALTH_TIMEOUT} 秒内未取得结果"}
-        except ValueError:
-            result = {"status": "failed", "detail": "远端检查进程未返回结果"}
+            result = _health_outcome(exc.output, timed_out=True)
         results[kind] = {"target": targets[kind], **result}
     return {"operation": "check_health", "checks": results}
 
@@ -373,7 +438,7 @@ def collect(request):  # 只读命令分派。健康检查不会扫描进程、�
     if request.get("operation") == "read_log":
         return read_training_log(request)  # 用户手动读取日志不重复扫描GPU，也不另开SSH。
     if request.get("operation") == "check_health":
-        return check_health(request.get("nas_path", ""))
+        return check_health(request.get("nas_path", ""), request.get("internet_url"))
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     boot_time = int(next(line.split()[1] for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime ")))
     ticks = os.sysconf("SC_CLK_TCK")

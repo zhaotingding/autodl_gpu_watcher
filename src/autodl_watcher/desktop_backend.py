@@ -33,7 +33,7 @@ from .paths import application_root, default_config_path, prepare_application
 from .session import GPU_PREFIX, HOSTS_PREFIX, REPORT_PREFIX, SESSION_PREFIX
 from .training_ai import (DEFAULT_LOG_CHARS, DEFAULT_OUTPUT_TOKENS, DEFAULT_PROMPT, excerpt,
                           load_settings as load_ai_settings, save_settings as save_ai_settings)
-from .training_config import TrainingServer, load_servers, save_servers
+from .training_config import DEFAULT_INTERNET_URL, TrainingServer, load_servers, save_servers
 from .training_service import TrainingService
 from .yaml_settings import read_settings, settings_source, write_settings
 
@@ -317,6 +317,8 @@ class DesktopBackend:
                     state["preferences"].update(live=False, convert_no_gpu=False)
             if view == "logs" or view == "platform" and show_log:
                 state["log_batch"] = self._log_batch(log_after, self.logs.maxlen if view == "logs" else 30)
+            if view == "settings" and section == "servers":
+                state["default_internet_url"] = DEFAULT_INTERNET_URL
             if view is None or view == "settings" and section == "monitor":
                 state["preferences"] = self._public_preferences()
             if view in {None, "shell"} or view == "settings" and section == "icon":
