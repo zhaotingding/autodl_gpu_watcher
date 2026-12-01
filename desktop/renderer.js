@@ -189,6 +189,7 @@ function navigate(page) {
   state.loadedView = "";
   state.renderingKey = "";
   state.navigationKey = "";
+  $("#page").classList.toggle("platform-page", page === "platform");
   $("#page").scrollTop = 0;
   $("#page").innerHTML = empty("正在读取页面");
   if (state.snapshot) renderNavigation(state.snapshot);
@@ -217,45 +218,121 @@ function meter(value, blue = false) {
   return `<span class="meter-wrap"><progress class="native-meter ${blue ? "blue" : ""}" max="100" value="${percent}"></progress><span class="meter-value">${number(percent)}%</span></span>`;
 }
 
-function platformPage(snapshot) {
-  const platform = snapshot.platform;
-  const hosts = platform.hosts;
+function platformOverview(snapshot) {
+  const { platform, worker, session, preferences } = snapshot;
+  const busy = worker.running;
+  const refreshing = busy && (worker.job === "discover" || (worker.job === "login" && session.status === "valid"));
+  const refreshLabel = refreshing ? (session.status === "valid" ? "正在补充资源…" : "正在刷新…") : "刷新服务器";
   const entries = platform.entries;
-  const telemetry = platform.telemetry;
-  const worker = snapshot.worker || {};
-  const session = snapshot.session || {};
-  const busy = Boolean(worker.running);
-  const monitoring = busy && worker.job === "monitor";
-  const statusClass = session.status === "valid" ? "success" : session.status === "invalid" ? "error" : "warning";
-  const selectedEntry = state.monitorEntry || snapshot.preferences?.entry;
-  const choices = entries.map((entry) => `<option value="${escapeHtml(entry)}" ${selectedEntry === entry ? "selected" : ""}>${escapeHtml(entry)}</option>`).join("");
-  const filterHosts = entries.map(entry => [entry, entry]);
-  const filterCards = platform.indices.map(index => [String(index), "GPU #" + index]);
-  // 如果刷新时主机或某张卡暂时消失，保留原筛选，用户能看到该对象暂无记录。
-  if (state.hostFilter && !entries.includes(state.hostFilter)) filterHosts.push([state.hostFilter, state.hostFilter + "（本轮未返回）"]);
-  if (state.gpuFilter !== "" && !platform.indices.includes(Number(state.gpuFilter))) filterCards.push([state.gpuFilter, "GPU #" + state.gpuFilter + "（本轮未返回）"]);
-  return `<div class="toolbar">
+  const hasHostList = session.status === "valid" || entries.length > 0;
+  const hasGpuSample = Boolean(platform.telemetry.collected_at || platform.gpu_count);
+  const selected = state.monitorEntry || preferences?.entry;
+  const options = entries.map(entry => `<option value="${escapeHtml(entry)}" ${entry === selected ? "selected" : ""}>${escapeHtml(entry)}</option>`).join("");
+  const tone = session.status === "valid" ? "success" : session.status === "invalid" ? "error" : "warning";
+  return `<div class="platform-commands">
+    <div class="command-group"><select id="monitor-entry" aria-label="监控入口">${options || '<option value="">选择入口</option>'}</select>
       ${button("monitor-start", "开始 GPU 监控", `class="primary" ${busy || !entries.length ? "disabled" : ""}`)}
-      ${button("monitor-stop", "停止监控", monitoring ? "" : "disabled")}
-      <select id="monitor-entry" aria-label="监控入口">${choices || '<option value="">选择入口</option>'}</select>
-      <span class="spacer"></span>${button("platform-refresh", "刷新服务器", busy ? "disabled" : "")}
+      ${button("monitor-stop", "停止监控", busy && worker.job === "monitor" ? "" : "disabled")}</div>
+    <div class="command-group">${button("platform-refresh", refreshLabel, busy ? "disabled" : "")}
       ${button("login-start", "登录 / 更新会话", busy ? "disabled" : "")}
-      ${worker.job === "login" && busy && session.status !== "valid" ? button("login-finish",
-        worker.login_finishing ? "登录处理中…" : "完成登录并关闭窗口", worker.login_finishing ? "disabled" : 'class="primary"') : ""}
-    </div>
-    <div class="inline-status ${statusClass}"><span class="signal"></span>平台会话 · ${escapeHtml(session.message || "AutoDL 尚未配置，可先添加 SSH 服务器")}${session.checked_at ? `<span class="subtle">· ${clock(session.checked_at)}</span>` : ""}</div>
-    <div class="summary-grid top-gap"><div class="summary-cell"><div class="summary-label">账号可见服务器</div><div class="summary-value">${entries.length}<small>个入口</small></div></div><div class="summary-cell"><div class="summary-label">已取得 GPU 数据</div><div class="summary-value">${platform.gpu_count}<small>张</small></div></div><div class="summary-cell"><div class="summary-label">平台空闲算力</div><div class="summary-value">${platform.available}<small>个配额</small></div></div></div>
-    <section class="panel"><div class="panel-header"><h2>服务器资源</h2><span class="subtle">${monitoring ? `采样间隔 ${escapeHtml(snapshot.preferences?.poll || "—")} 秒` : "平台与 GPU 同启停"}</span></div>
-    <div class="resource-filters toolbar">${select("filter-host", "主机", [["", "全部主机"], ...filterHosts], state.hostFilter)}${select("filter-gpu", "显卡", [["", "全部显卡"], ...filterCards], state.gpuFilter)}<span class="spacer"></span><span class="subtle ${telemetry.error ? "warning-text" : ""}">Telemetry · ${escapeHtml(telemetry.error || (telemetry.collected_at ? "最近成功 " + clock(telemetry.collected_at) : "等待采样"))}</span></div>
+      ${worker.job === "login" && busy && session.status === "checking" ? button("login-finish",
+        worker.login_finishing ? "登录处理中…" : "完成登录并关闭窗口", worker.login_finishing ? "disabled" : 'class="primary"') : ""}</div>
+    </div><div class="platform-readout"><dl class="platform-counts">
+      <div><dt>可见服务器</dt><dd>${hasHostList ? entries.length : "—"}</dd></div>
+      <div><dt>已采样 GPU</dt><dd>${hasGpuSample ? platform.gpu_count : "—"}</dd></div>
+      <div><dt>空闲配额</dt><dd>${hasHostList ? platform.available : "—"}</dd></div></dl>
+    <div class="inline-status ${tone}" role="status"><span class="signal"></span>${escapeHtml(session.message || "会话尚未核验")}${session.checked_at ? `<time>${clock(session.checked_at)}</time>` : ""}</div></div>`;
+}
+
+function platformResources(platform, poll, sessionStatus) {
+  const { hosts, entries, indices, telemetry } = platform;
+  const filterHosts = entries.map(entry => [entry, entry]);
+  const filterCards = indices.map(index => [String(index), "GPU #" + index]);
+  // 选中的入口或显卡本轮暂无数据时，筛选项仍可见。
+  if (state.hostFilter && !entries.includes(state.hostFilter)) filterHosts.push([state.hostFilter, state.hostFilter + "（本轮未返回）"]);
+  if (state.gpuFilter !== "" && !indices.includes(Number(state.gpuFilter))) filterCards.push([state.gpuFilter, "GPU #" + state.gpuFilter + "（本轮未返回）"]);
+  const fault = telemetry.error && !["尚未采样", "等待采样"].includes(telemetry.error);
+  const sampling = fault ? telemetry.error : telemetry.collected_at ? "最近采样 " + clock(telemetry.collected_at) : "等待 GPU 采样";
+  return `<header class="platform-section-bar"><h2>服务器资源</h2><div class="resource-filters">
+    ${select("filter-host", "主机", [["", "全部主机"], ...filterHosts], state.hostFilter)}
+    ${select("filter-gpu", "显卡", [["", "全部显卡"], ...filterCards], state.gpuFilter)}</div>
+    <span class="sampling-state ${fault ? "warning-text" : ""}" title="${escapeHtml(sampling)}">${escapeHtml(sampling)}${poll ? ` · 每 ${escapeHtml(poll)} 秒` : ""}</span></header>
     <div class="table-scroll resource-table"><table><thead><tr><th>服务器 / GPU</th><th>空闲 / 总数</th><th>显存占用</th><th>GPU 利用率</th><th>显存 / GiB</th><th>数据时间</th><th>采样状态</th></tr></thead><tbody>
     ${hosts.map((host) => `<tr class="server-row"><td>${escapeHtml(host.entry)}</td><td>${escapeHtml(host.slots)}</td><td colspan="4"></td><td>${escapeHtml(host.state || "等待采样")}</td></tr>${(host.rows || []).map((gpu) => `<tr><td class="gpu-name"><button class="gpu-link" type="button" data-action="gpu-detail" data-host="${escapeHtml(host.entry)}" data-gpu="${escapeHtml(gpu.gpu_index)}" aria-label="${escapeHtml(host.entry)} GPU #${escapeHtml(gpu.gpu_index)} 详情">GPU #${escapeHtml(gpu.gpu_index)}</button></td><td></td><td>${meter(gpu.memory_pct)}</td><td>${meter(gpu.util_pct, true)}</td><td>${gpu.used_mb == null ? "—" : `${number(gpu.used_mb / 1024, 1)} / ${number(gpu.total_mb / 1024, 1)}`}</td><td>${clock(gpu.observed_at)}</td><td class="${gpu.state === "正常" ? "" : "warning-text"}">${escapeHtml(gpu.state)}${gpu.physical ? " · 物理机" : ""}</td></tr>`).join("")}`).join("")}
-    </tbody></table>${!hosts.length ? (entries.length ? empty("当前筛选没有匹配的资源") : empty("等待平台资源", "完成 AutoDL 登录后刷新服务器，或在设置中配置自己的 GPU 采集站。")) : ""}</div>
-    ${platform.pages > 1 ? `<div class="toolbar page-controls">${button("prev-resources", "上一页", platform.page === 1 ? "disabled" : "")}<span>第 ${platform.page} / ${platform.pages} 页</span>${button("next-resources", "下一页", platform.page === platform.pages ? "disabled" : "")}</div>` : ""}</section>
-    <section class="panel"><div class="panel-header"><h2>实时监控</h2><div class="actions-group">${button("toggle-recent", state.showRecent ? "收起" : "展开", `aria-expanded="${state.showRecent}"`)}${button("open-logs", "全部日志")}</div></div>${state.showRecent ? logOutput() : ""}</section>`;
+    </tbody></table>${!hosts.length ? (entries.length ? empty("当前筛选没有匹配的资源") : sessionStatus === "valid" ? empty("当前账号没有可见服务器") : empty("等待平台资源", "登录 AutoDL 后将自动显示账号可见的服务器。")) : ""}</div>
+    ${platform.pages > 1 ? `<div class="toolbar page-controls">${button("prev-resources", "上一页", platform.page === 1 ? "disabled" : "")}<span>第 ${platform.page} / ${platform.pages} 页</span>${button("next-resources", "下一页", platform.page === platform.pages ? "disabled" : "")}</div>` : ""}`;
+}
+
+function renderPlatform(snapshot) {
+  const page = $("#page");
+  let overview = $("#platform-overview");
+  if (!overview) {
+    page.innerHTML = `<div id="platform-overview"></div><section id="platform-resources" aria-label="服务器资源"></section>
+      <section class="platform-console"><header class="platform-section-bar"><h2>实时监控</h2><div class="command-group">
+      ${button("toggle-recent", "收起", 'aria-controls="realtime-output"')}${button("open-logs", "全部日志")}</div></header>${logOutput()}</section>`;
+    overview = $("#platform-overview");
+  }
+  const { platform, worker, session, preferences } = snapshot;
+  const focus = document.activeElement?.id;
+  // 顶部操作、资源表、日志独立更新，追加日志不会打断筛选或替换表格。
+  const overviewKey = JSON.stringify([platform.entries, platform.gpu_count, Boolean(platform.telemetry.collected_at), platform.available, worker.job, worker.running,
+    worker.login_finishing, session, preferences?.entry, state.monitorEntry]);
+  if (overview.renderKey !== overviewKey) {
+    overview.innerHTML = platformOverview(snapshot);
+    overview.renderKey = overviewKey;
+  }
+  const resources = $("#platform-resources");
+  const poll = worker.running && worker.job === "monitor" && preferences?.poll;
+  const resourceKey = JSON.stringify([platform, state.hostFilter, state.gpuFilter, poll, !platform.entries.length && session.status]);
+  if (resources.renderKey !== resourceKey) {
+    const table = $(".resource-table", resources);
+    const top = table?.scrollTop || 0, left = table?.scrollLeft || 0;
+    resources.innerHTML = platformResources(platform, poll, session.status);
+    $(".resource-table", resources).scrollTo(left, top);
+    resources.renderKey = resourceKey;
+  }
+  if (["monitor-entry", "filter-host", "filter-gpu"].includes(focus) && document.activeElement.id !== focus) {
+    document.getElementById(focus)?.focus({ preventScroll: true });
+  }
+  const toggle = $('[data-action="toggle-recent"]', page);
+  toggle.textContent = state.showRecent ? "收起" : "展开";
+  toggle.setAttribute("aria-expanded", String(state.showRecent));
+  page.classList.toggle("recent-collapsed", !state.showRecent);
+  $("#realtime-output").hidden = !state.showRecent;
+  if (state.showRecent) updateLogOutput();
 }
 
 function logOutput() {
-  return `<div class="terminal" id="realtime-output" aria-label="实时监控输出">${state.logLines.map(line => `<div class="log-line ${escapeHtml(line.level)}" data-seq="${line.seq}">${escapeHtml(line.text)}</div>`).join("") || empty("等待监控输出")}</div>`;
+  return '<div class="terminal" id="realtime-output" aria-label="实时监控输出" tabindex="0"></div>';
+}
+
+function updateLogOutput() {
+  const output = $("#realtime-output");
+  const lines = state.logLines;
+  const first = lines[0]?.seq, last = lines.at(-1)?.seq;
+  if (output.dataset.first === String(first) && output.dataset.last === String(last) && !state.jumpToLatest) return;
+  const top = output.getBoundingClientRect().top;
+  const follow = state.jumpToLatest || !output.childElementCount || output.scrollHeight - output.scrollTop - output.clientHeight < 30;
+  const anchor = follow ? null : [...output.children].find(line => line.getBoundingClientRect().bottom > top);
+  const offset = anchor ? anchor.getBoundingClientRect().top - top : 0;
+  if (!lines.length) {
+    output.innerHTML = empty("等待监控输出");
+  } else {
+    const previous = Number(output.lastElementChild?.dataset.seq);
+    // 切页或日志游标重置时重读，通常只移除淘汰的旧行并追加新行。
+    if (!Number.isFinite(previous) || previous > last || Number(output.dataset.first) > first) output.replaceChildren();
+    while (output.firstElementChild && Number(output.firstElementChild.dataset.seq) < first) output.firstElementChild.remove();
+    const after = Number(output.lastElementChild?.dataset.seq ?? -1);
+    const additions = lines.filter(line => line.seq > after);
+    output.insertAdjacentHTML("beforeend", additions.map(line =>
+      `<div class="log-line ${escapeHtml(line.level)}" data-seq="${line.seq}">${escapeHtml(line.text)}</div>`).join(""));
+  }
+  output.dataset.first = String(first);
+  output.dataset.last = String(last);
+  if (follow) output.scrollTop = output.scrollHeight;
+  else if (anchor?.isConnected) output.scrollTop += anchor.getBoundingClientRect().top - top - offset;
+  else output.scrollTop = 0;
+  state.jumpToLatest = false;
 }
 
 function logsPage() {
@@ -479,6 +556,13 @@ function render() {
   const titles = { platform: "AutoDL 平台算力", logs: "监控日志", settings: "全局设置", network: "网络连接详情" };
   $("#page-title").textContent = titles[state.page] || selected?.name || "服务器";
   $("#eyebrow").textContent = selected ? "SSH 训练监控" : state.page === "settings" ? "配置与偏好" : "资源与训练";
+  $("#page").classList.toggle("platform-page", state.page === "platform");
+  if (state.page === "platform") return renderPlatform(snapshot);
+  if (state.page === "logs") {
+    if (!$(".full-logs")) $("#page").innerHTML = logsPage();
+    updateLogOutput();
+    return;
+  }
   if (state.page === "settings") {
     if (state.renderingKey !== "settings") {
       $("#page").innerHTML = settingsPage();
@@ -487,39 +571,15 @@ function render() {
     }
     return;
   }
-  const key = JSON.stringify(state.page === "platform" ? [state.page, snapshot.platform, state.showRecent, state.logCursor, snapshot.worker, snapshot.session, snapshot.preferences]
-    : state.page === "logs" ? [state.page, state.logCursor]
-    : state.page === "network" ? [state.page, state.network, state.networkView, state.networkFilter, state.networkAutomatic]
+  const key = JSON.stringify(state.page === "network" ? [state.page, state.network, state.networkView, state.networkFilter, state.networkAutomatic]
       : [state.page, selected, state.showHistory.has(selected?.id)]);
   if (state.renderingKey === key) return;
   state.renderingKey = key;
-  const current = $("#realtime-output");
-  const followLog = state.jumpToLatest || !current || current.scrollTop + current.clientHeight >= current.scrollHeight - 30;
-  const logPosition = current?.scrollTop || 0;
-  const logTop = current?.getBoundingClientRect().top;
-  const anchor = followLog ? null : [...current.children].find(line => line.getBoundingClientRect().bottom > logTop);
-  const offset = anchor ? anchor.getBoundingClientRect().top - current.getBoundingClientRect().top : 0;
-  const resourceScroll = $(".resource-table")?.scrollTop || 0;
-  const focusedId = document.activeElement?.id;
   const intervalValue = $("#training-interval")?.value;
   const filterFocused = document.activeElement?.id === "network-filter";
   const selection = filterFocused ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
-  $("#page").innerHTML = state.page === "platform" ? platformPage(snapshot) : state.page === "logs" ? logsPage() : state.page === "network" ? renderNetwork()
+  $("#page").innerHTML = state.page === "network" ? renderNetwork()
     : selected ? trainingPage(selected) : empty("服务器已移除", "在全局设置中添加连接。");
-  const output = $("#realtime-output");
-  if (output) {
-    output.scrollTop = followLog ? output.scrollHeight : logPosition;
-    output.scrollLeft = current?.scrollLeft || 0;
-    if (anchor?.dataset.seq) {
-      const line = output.querySelector(`[data-seq="${anchor.dataset.seq}"]`);
-      // 环形缓冲淘汰早期行时，按仍在阅读的行号及像素偏移恢复位置。
-      if (line) output.scrollTop += line.getBoundingClientRect().top - output.getBoundingClientRect().top - offset;
-      else output.scrollTop = 0;
-    }
-  }
-  state.jumpToLatest = false;
-  if ($(".resource-table")) $(".resource-table").scrollTop = resourceScroll;
-  if (["filter-host", "filter-gpu", "monitor-entry"].includes(focusedId)) document.getElementById(focusedId)?.focus({preventScroll:true});
   if (intervalValue != null && $("#training-interval")) $("#training-interval").value = intervalValue;
   if (filterFocused) {
     $("#network-filter").focus();
@@ -649,7 +709,12 @@ document.addEventListener("click", async (event) => {
     const action = target.dataset.action;
     if (action === "open-logs") return navigate("logs");
     if (action === "latest-logs") { state.jumpToLatest = true; state.renderingKey = ""; return await refresh(); }
-    if (action === "toggle-recent") { state.showRecent = !state.showRecent; state.logCursor = 0; state.viewGeneration++; return await refresh(); }
+    if (action === "toggle-recent") {
+      state.showRecent = !state.showRecent;
+      state.viewGeneration++;
+      render();
+      return await refresh();
+    }
     if (action === "prev-resources" || action === "next-resources") {
       state.resourcePage += action === "prev-resources" ? -1 : 1;
       state.viewGeneration++; return await refresh();

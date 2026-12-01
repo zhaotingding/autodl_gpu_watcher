@@ -326,12 +326,15 @@ async function run() {
       await evaluate(`(() => {
         state.refreshing = true
         state.networkAutomatic = false
+        document.querySelector('#toast').hidden=true
         state.snapshot = structuredClone(state.snapshot)
-        const host = {entry:'autodl-demo-1 · 合成展示',slots:'1/2',state:'正常',rows:[
-          {gpu_index:0,memory_pct:72,util_pct:98,used_mb:23593,total_mb:32768,observed_at:new Date().toISOString(),state:'正常'},
-          {gpu_index:1,memory_pct:18,util_pct:12,used_mb:5898,total_mb:32768,observed_at:new Date().toISOString(),state:'正常'}]}
-        state.snapshot.platform = {hosts:[host], entries:[host.entry], indices:[0,1], gpu_count:2, available:1,
-          page:1,pages:1,matched:2,telemetry:{collected_at:new Date().toISOString()}}
+        const stamp=new Date().toISOString()
+        const hosts=[4,4,3,3,2,2].map((n,i)=>({entry:'autodl-demo-'+(i+1),slots:'1/'+n,state:'正常',
+          rows:Array.from({length:n},(_,g)=>({gpu_index:g,memory_pct:[72,18,56,0][g],util_pct:[98,12,49,0][g],
+            used_mb:[23593,5898,18350,0][g],total_mb:32768,observed_at:stamp,state:'正常'}))}))
+        state.snapshot.platform={hosts,entries:hosts.map(h=>h.entry),indices:[0,1,2,3],gpu_count:18,available:6,
+          page:1,pages:1,matched:18,telemetry:{collected_at:stamp}}
+        state.snapshot.session={status:'valid',message:'登录会话有效，已核验主机接口',checked_at:stamp}
         state.snapshot.preferences ||= {}
         const server = state.snapshot.servers[0], now = Date.now()/1000
         server.name='隔离服务器 · 合成展示'
@@ -348,14 +351,39 @@ async function run() {
             advanced_at:now-20,started_at:now-7200,last_alive_at:now,gpu_indices:[0],gpu_memory_mb:22000,tmux_session:'demo-session',
             rule_status:'专用规则已启用 · 合成展示',progress:{epoch:8,total_epochs:30,step:7200,total_steps:21600,
               train:{epoch:8,step:7200,metrics:{loss:.0834,auc:.9721}},tests:{validation:{epoch:7,step:6300,metrics:{auc:.9845,ce:.1548}}}}}]}
-        state.logLines=[{level:'success',text:'隔离视觉展示：GPU采样正常，数据为合成快照'},
-          {level:'normal',text:'SSH实际采集未启动，展示进程与训练卡片的排版'}]
+        const stages=['平台会话核验成功','已读取主机列表 · 6 台服务器','GPU 采样完成 · 18 张显卡','实例资格核验完成']
+        state.logLines=Array.from({length:24},(_,i)=>({seq:i+1,level:i%4===0?'success':'normal',
+          text:'[16:'+String(30+Math.floor(i/4)).padStart(2,'0')+':0'+(i%4)+'] '+stages[i%4]}))
+        state.logCursor=24
         state.snapshot.theme='dark'
         applyTheme('dark')
         window.showFixturePage = page => { state.page=state.loadedView=page; state.renderingKey=''; render() }
         showFixturePage('platform')
       })()`)
       await capture('platform-dark.png')
+      for (const [width,height] of [[1280,720],[860,660]]) {
+        await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false})
+        const layout=await evaluate(`(() => {
+          const table=document.querySelector('.resource-table'), log=document.querySelector('#realtime-output')
+          const tableNode=table.querySelector('table'), rect=log.getBoundingClientRect()
+          const visible=[...log.children].filter(line=>{const r=line.getBoundingClientRect();return r.top>=rect.top && r.bottom<=rect.bottom}).length
+          table.scrollTop=120
+          const top=table.scrollTop
+          state.logLines.push({seq:++state.logCursor,level:'normal',text:'下一条采样'});render()
+          return {visible, onScreen:rect.bottom<=document.querySelector('#page').getBoundingClientRect().bottom+1,
+            stable:tableNode===document.querySelector('.resource-table table') && top>0 && table.scrollTop===top}
+        })()`)
+        assert.ok(layout.visible>=4 && layout.onScreen && layout.stable, '满表时的首屏及滚动位置 '+JSON.stringify(layout))
+        if (width===1280) {
+          await evaluate("document.querySelector('.resource-table').scrollTop=0")
+          await capture('platform-1280-dark.png')
+        }
+      }
+      await evaluate("document.querySelector('[data-action=toggle-recent]').click()")
+      assert.equal(await evaluate("document.querySelector('#realtime-output').hidden"),true)
+      await evaluate("document.querySelector('[data-action=toggle-recent]').click()")
+      assert.equal(await evaluate("document.querySelector('#realtime-output').hidden"),false)
+      await send('Emulation.clearDeviceMetricsOverride')
       await evaluate("state.snapshot.theme='light'; applyTheme('light'); state.renderingKey=''; render()")
       await capture('platform-light.png')
       await evaluate("state.snapshot.theme='dark'; applyTheme('dark')")

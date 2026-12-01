@@ -428,35 +428,108 @@ a{
   color:var(--muted);
   font-size:12px
 }
-.summary-grid{
+/* 平台页在窗口内分配资源表和实时日志的高度，两者分别滚动。 */
+.workspace:has(.platform-page) .workspace-header{
+  min-height:46px;
+  padding:6px 16px;
+  background:var(--surface)
+}
+.workspace:has(.platform-page) .eyebrow{display:none}
+.workspace:has(.platform-page) h1{font-size:21px;line-height:1.35}
+.page.platform-page{
   display:grid;
-  grid-template-columns:repeat(3,minmax(0,1fr));
-  gap:12px;
-  margin-bottom:17px
+  grid-template-rows:auto minmax(0,1fr) clamp(150px,28%,300px);
+  padding:0;
+  overflow:hidden
 }
-.summary-cell{
-  border:1px solid var(--line);
-  border-radius:8px;
-  background:var(--surface);
-  padding:13px 16px
-}
-.summary-label{
-  color:var(--muted);
-  font-size:11px
-}
-.summary-value{
+.page.platform-page.recent-collapsed{grid-template-rows:auto minmax(0,1fr) auto}
+#platform-overview{min-width:0;border-bottom:1px solid var(--line)}
+.platform-commands,.platform-readout,.platform-section-bar{
   display:flex;
-  gap:8px;
-  align-items:baseline;
-  font-size:25px;
-  font-weight:600;
-  margin-top:2px;
-  font-variant-numeric:tabular-nums
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:6px 14px;
+  padding:7px 16px
 }
-.summary-value small{
-  font-size:11px;
-  font-weight:400;
-  color:var(--muted)
+.platform-commands{border-bottom:1px solid var(--line)}
+.command-group,.platform-page .resource-filters{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:5px
+}
+.platform-page :is(.command-group,.resource-filters) :is(button,select){
+  min-height:30px;
+  padding:3px 8px;
+  font-size:15px;
+  line-height:1.45
+}
+.platform-readout{padding-block:8px}
+.platform-commands .primary:enabled{background:var(--accent);border-color:var(--accent);color:#15263e}
+:root[data-theme="light"] .platform-commands .primary:enabled{color:#fff}
+.platform-counts{display:flex;align-items:center;flex-wrap:wrap;gap:4px 0;margin:0}
+.platform-counts > div{display:flex;gap:6px;align-items:baseline;padding-inline:12px;border-left:1px solid var(--line)}
+.platform-counts > div:first-child{padding-left:0;border:0}
+.platform-counts dt{font-size:14px;color:var(--muted)}
+.platform-counts dd{margin:0;font-size:18px;font-weight:600;font-variant-numeric:tabular-nums}
+.platform-page .inline-status{font-size:13px}
+.platform-page .inline-status time{color:var(--muted);font-variant-numeric:tabular-nums}
+#platform-resources,.platform-console{
+  display:flex;
+  flex-direction:column;
+  overflow:hidden;
+  min-height:0;
+  min-width:0
+}
+.platform-section-bar{
+  flex:none;
+  border-bottom:1px solid var(--line);
+  background:var(--surface);
+  padding-block:5px
+}
+.platform-section-bar h2{margin:0;font-size:15px}
+.platform-page .resource-filters{padding:0;margin-right:auto}
+.platform-page .resource-filters label{font-size:13px;color:var(--muted)}
+.platform-page #filter-host{margin-right:5px}
+.platform-page .sampling-state{
+  min-width:0;
+  max-width:100%;
+  flex:1 1 120px;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  text-align:right;
+  color:var(--muted);
+  font-size:13px
+}
+.platform-page .sampling-state.warning-text{color:var(--warning)}
+.platform-page .resource-table,.platform-page .terminal{
+  flex:1;
+  min-height:0;
+  max-height:none;
+  overflow:auto;
+  overscroll-behavior:contain
+}
+.platform-page table{font-size:14px}
+.platform-page th{font-size:13px;font-weight:600}
+.platform-page :is(th,td){padding:5px 10px}
+.platform-page .gpu-name{padding-left:21px}
+.platform-page .meter-value{font-size:13px}
+.platform-page .page-controls{flex:none;margin:0;padding:4px 16px;border-top:1px solid var(--line)}
+.platform-console{border-top:1px solid var(--line)}
+.platform-console .terminal{
+  padding:7px 16px 10px;
+  font:13px/1.6 Consolas,"Microsoft YaHei UI",monospace;
+  overflow-anchor:none
+}
+.platform-console .terminal[hidden]{display:none}
+.platform-page .empty-state{padding:18px}
+@media(max-width:1050px){
+  .platform-page :is(th,td){padding-inline:7px}
+  .platform-page .meter-wrap{min-width:80px;gap:5px}
+  .platform-page .native-meter{width:48px}
+  .platform-commands,.platform-readout,.platform-section-bar{padding-inline:12px}
 }
 .table-scroll{
   overflow:auto;
@@ -530,10 +603,6 @@ tr.server-row td{
 .meter-value{
   min-width:35px;
   font-size:11px
-}
-.resource-table{
-  max-height:430px;
-  min-height:200px
 }
 .empty-state{
   padding:35px 20px;
@@ -972,12 +1041,6 @@ details.network-note summary{
     grid-template-columns:125px minmax(0,1fr);
     gap:13px
   }
-  .summary-cell{
-    padding:10px 12px
-  }
-  .summary-value{
-    font-size:22px
-  }
   .task-meta{
     gap:3px 10px
   }
@@ -1010,12 +1073,6 @@ details.network-note summary{
   }
   h1{
     font-size:19px
-  }
-  .summary-grid{
-    gap:7px
-  }
-  .summary-value{
-    font-size:20px
   }
   .form-grid{
     grid-template-columns:1fr;
