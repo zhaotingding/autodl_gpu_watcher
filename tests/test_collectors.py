@@ -272,6 +272,17 @@ class PlatformClassificationV052Test(unittest.TestCase):
         with self.assertRaises(PlatformAuthenticationError):
             collector._collect_machine_list_via_browser()
 
+    def test_client_side_login_redirect_interrupts_pending_api_without_another_request(self):
+        collector = PlatformBrowserCollector(self._config())
+        page, event = Mock(url=collector.config.page_url), Mock()
+        event.is_done.return_value = False
+        page.wait_for_timeout.side_effect = lambda _: setattr(page, "url", "https://private.autodl.com/login?next=/console")
+        with self.assertRaises(PlatformAuthenticationError):
+            collector._wait_for_list_or_login(page, event)
+        page.wait_for_timeout.assert_called_once()
+        self.assertFalse(collector._url_is_login("https://other.example/login?next=autodl.com"))
+        self.assertFalse(collector._url_is_login("https://private.autodl.com/console?next=/login"))
+
     def test_cached_machine_list_uses_direct_api_without_page_reload(self) -> None:
         collector = PlatformBrowserCollector(self._config())
         collector._authorization = "Bearer token"
@@ -793,7 +804,7 @@ class InstanceStateCollectorTest(unittest.TestCase):
         self.assertTrue(predicate(page.expect_request.return_value.__enter__.return_value.value))
         self.assertFalse(predicate(Mock(url="https://other.example/api/v2/instance/list", method="POST")))
         page.goto.assert_called_once_with(
-            "https://private.autodl.com/console/instance", wait_until="domcontentloaded",
+            "https://private.autodl.com/console/instance", wait_until="commit", timeout=20000,
         )
         page.close.assert_called_once()
 

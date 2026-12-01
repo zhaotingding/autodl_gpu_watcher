@@ -240,7 +240,8 @@ function platformPage(snapshot) {
       <select id="monitor-entry" aria-label="监控入口">${choices || '<option value="">选择入口</option>'}</select>
       <span class="spacer"></span>${button("platform-refresh", "刷新服务器", busy ? "disabled" : "")}
       ${button("login-start", "登录 / 更新会话", busy ? "disabled" : "")}
-      ${worker.job === "login" && busy ? button("login-finish", "完成登录并关闭窗口", 'class="primary"') : ""}
+      ${worker.job === "login" && busy && session.status !== "valid" ? button("login-finish",
+        worker.login_finishing ? "登录处理中…" : "完成登录并关闭窗口", worker.login_finishing ? "disabled" : 'class="primary"') : ""}
     </div>
     <div class="inline-status ${statusClass}"><span class="signal"></span>平台会话 · ${escapeHtml(session.message || "AutoDL 尚未配置，可先添加 SSH 服务器")}${session.checked_at ? `<span class="subtle">· ${clock(session.checked_at)}</span>` : ""}</div>
     <div class="summary-grid top-gap"><div class="summary-cell"><div class="summary-label">账号可见服务器</div><div class="summary-value">${entries.length}<small>个入口</small></div></div><div class="summary-cell"><div class="summary-label">已取得 GPU 数据</div><div class="summary-value">${platform.gpu_count}<small>张</small></div></div><div class="summary-cell"><div class="summary-label">平台空闲算力</div><div class="summary-value">${platform.available}<small>个配额</small></div></div></div>
@@ -679,7 +680,17 @@ document.addEventListener("click", async (event) => {
     if (action === "monitor-stop") await call("monitor.stop", {}, target);
     if (action === "platform-refresh") await call("monitor.refresh", {}, target);
     if (action === "login-start") await call("login.start", {}, target);
-    if (action === "login-finish") await call("login.finish", {}, target);
+    if (action === "login-finish") {
+      target.textContent = "正在关闭 Edge…";
+      target.disabled = true;
+      try {
+        await call("login.finish");
+      } catch (error) {
+        target.textContent = "完成登录并关闭窗口";
+        target.disabled = false;
+        throw error;
+      }
+    }
     if (action === "training-start") await call("training.start", { server_id: server.id, interval: Number($("#training-interval").value) }, target);
     if (action === "training-stop") await call("training.stop", { server_id: server.id }, target);
     if (action === "training-check-health") await call("training.check_health", { server_id: server.id }, target);
@@ -898,6 +909,7 @@ if (!api) {
 } else {
   api.onEvent((event) => {
     const name = event.event || event.type;
+    if (name === "platform.changed" && state.page === "platform") return void refresh();
     const message = event.data?.message || event.message;
     if (name === "update") updateStatus(event.data);
     if (name === "check-update") checkUpdates().catch(() => {});

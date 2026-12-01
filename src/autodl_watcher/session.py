@@ -1,4 +1,5 @@
 import json
+import threading
 from datetime import datetime
 from dataclasses import asdict
 
@@ -7,11 +8,18 @@ SESSION_PREFIX = "WATCHER_SESSION "
 GPU_PREFIX = "WATCHER_GPUS "
 REPORT_PREFIX = "WATCHER_REPORT "
 HOSTS_PREFIX = "WATCHER_HOSTS "
+_output_lock = threading.Lock()
 
 
-def emit_platform_hosts(hosts):
-    rows = [(entry, f"{idle}/{total}", None) for host in hosts for entry, idle, total in host.source_slots]
-    print(HOSTS_PREFIX + json.dumps(rows, ensure_ascii=False), flush=True)  # 资源更新不冒充新的开机资格核验。
+def write_worker_line(text):
+    # 平台浏览器与 GPU HTTP 可同时返回，正文和换行必须成对写入同一管道。
+    with _output_lock:
+        print(text, flush=True)
+
+
+def emit_platform_hosts(hosts, *, eligibility=None):
+    rows = [(entry, f"{idle}/{total}", eligibility) for host in hosts for entry, idle, total in host.source_slots]
+    write_worker_line(HOSTS_PREFIX + json.dumps(rows, ensure_ascii=False))
 
 
 def emit_session(status, message, *, account=None, release_candidates=()):  # 电源确认只用身份与候选实例，不取凭据。
@@ -20,7 +28,7 @@ def emit_session(status, message, *, account=None, release_candidates=()):  # �
     if account:
         payload["account"] = account
         payload["release_candidates"] = list(release_candidates)
-    print(SESSION_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
+    write_worker_line(SESSION_PREFIX + json.dumps(payload, ensure_ascii=False))
 
 
 def emit_gpu_samples(samples, hosts, stale_after_seconds, error="", *, collected_at=None,
@@ -35,4 +43,4 @@ def emit_gpu_samples(samples, hosts, stale_after_seconds, error="", *, collected
             payload["poll_seconds"] = poll_seconds
         if next_sample_at is not None:
             payload["next_sample_at"] = next_sample_at.isoformat()
-    print(GPU_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
+    write_worker_line(GPU_PREFIX + json.dumps(payload, ensure_ascii=False))

@@ -138,6 +138,31 @@ class GuiOptionsTest(unittest.TestCase):
         telemetry.return_value.collect.assert_called_once()
         telemetry.return_value.close.assert_called_once()
 
+    def test_slow_instances_do_not_hold_host_session_or_gpu_output(self):
+        from threading import Event
+        from autodl_watcher.models import PlatformHost
+        gpu_published = Event()
+        class Output(io.StringIO):
+            def write(self, value):
+                result = super().write(value)
+                if value.startswith("WATCHER_GPUS "):
+                    gpu_published.set()
+                return result
+        with patch("autodl_watcher.collectors.PlatformBrowserCollector") as platform, \
+             patch("autodl_watcher.collectors.TelemetryApiCollector") as telemetry, \
+             patch("sys.stdout", new_callable=Output) as output:
+            platform.return_value.collect.return_value = [PlatformHost("gpu-203", 1, 2, ("entry",), (("entry", 1, 2),))]
+            telemetry.return_value.collect.return_value = []
+            milestones = []
+            def instances():
+                milestones.append(('["entry", "1/2", "未核验"]' in output.getvalue(),
+                                   '"status": "valid"' in output.getvalue(), gpu_published.wait(2)))
+                return []
+            platform.return_value.get_account_instances.side_effect = instances
+            discover()
+            self.assertEqual(milestones, [(True, True, True)])
+            self.assertIn('["entry", "1/2", "无实例"]', output.getvalue())
+
     def test_discover_without_telemetry_preserves_platform_hosts_and_valid_session(self):
         from autodl_watcher.models import PlatformHost
         from autodl_watcher.session import GPU_PREFIX

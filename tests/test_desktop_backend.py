@@ -266,7 +266,10 @@ class DesktopBackendTest(unittest.TestCase):
         process.poll.return_value = None
         self.backend.process, self.backend.job = process, "login"
         self.backend.dispatch("login.finish")
+        self.backend.dispatch("login.finish")
         self.assertEqual(process.stdin.getvalue(), "\n")
+        self.assertTrue(self.backend.snapshot("platform")["worker"]["login_finishing"])
+        self.assertIn("正在关闭", self.backend.session["message"])
         with self.assertRaisesRegex(ValueError, "完成登录"):
             self.backend.dispatch("shutdown")
         self.assertFalse(self.backend.closing)

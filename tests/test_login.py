@@ -87,6 +87,8 @@ class LoginV051Test(unittest.TestCase):
 
 class LoginWorkflowV051Test(unittest.TestCase):
     def test_interactive_login_uses_clean_profile_then_syncs(self) -> None:
+        import io
+        from contextlib import redirect_stdout
         from types import SimpleNamespace
         from autodl_watcher.login import interactive_login
 
@@ -108,9 +110,12 @@ class LoginWorkflowV051Test(unittest.TestCase):
                  patch("autodl_watcher.login.automation_flags_present", return_value=False), \
                  patch("autodl_watcher.login.sync_login_profile_to_browser") as sync, \
                  patch("autodl_watcher.login.time.sleep"), \
-                 patch("builtins.input", return_value=""):
+                 patch("sys.stdin", io.StringIO("\n")), redirect_stdout(io.StringIO()) as output:
                 interactive_login(config, reason="manual")
 
+            messages = [line for line in output.getvalue().splitlines() if "WATCHER_SESSION " in line]
+            self.assertTrue(messages)
+            self.assertTrue(all(line.startswith("WATCHER_SESSION ") for line in messages))
             clean_profile = browser_profile.parent / "native_login_profile"
             launch.assert_called_once_with(edge_path, clean_profile, config.platform.page_url)
             sync.assert_called_once_with(clean_profile, browser_profile)
@@ -129,6 +134,10 @@ class LoginWorkflowV051Test(unittest.TestCase):
             (login_profile / "Cookies").write_text("fresh", encoding="utf-8")
             (login_profile / "SingletonLock").write_text("lock", encoding="utf-8")
             (browser_profile / "Cookies").write_text("stale", encoding="utf-8")
+            for directory in ("Default/Cache", "Default/Code Cache", "Default/GPUCache", "Default/IndexedDB/Cache"):
+                folder = login_profile / directory
+                folder.mkdir(parents=True)
+                (folder / "marker").write_text("fixture")
 
             with patch("autodl_watcher.login.terminate_profile_edge_processes"), \
                  patch("autodl_watcher.login.close_profile_edge_windows"), \
@@ -137,9 +146,29 @@ class LoginWorkflowV051Test(unittest.TestCase):
 
             self.assertEqual((browser_profile / "Cookies").read_text(encoding="utf-8"), "fresh")
             self.assertFalse((browser_profile / "SingletonLock").exists())
+            self.assertFalse((browser_profile / "Default/Cache").exists())
+            self.assertFalse((browser_profile / "Default/Code Cache").exists())
+            self.assertFalse((browser_profile / "Default/GPUCache").exists())
+            self.assertTrue((browser_profile / "Default/IndexedDB/Cache/marker").is_file())
 
 
 class LoginProfileHandoffTest(unittest.TestCase):
+    def test_closed_profiles_skip_duplicate_queries_and_failed_copy_preserves_old_login(self):
+        from autodl_watcher.login import sync_login_profile_to_browser
+        with tempfile.TemporaryDirectory() as directory:
+            source, target = Path(directory)/"native", Path(directory)/"monitor"
+            source.mkdir()
+            target.mkdir()
+            (target/"Cookies").write_bytes(b"old")
+            with patch("autodl_watcher.login.close_profile_edge_windows", return_value=False), \
+                 patch("autodl_watcher.login.terminate_profile_edge_processes", return_value=False), \
+                 patch("autodl_watcher.login.wait_for_profile_edge_exit") as wait, \
+                 patch("autodl_watcher.login.shutil.copytree", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    sync_login_profile_to_browser(source, target)
+            wait.assert_not_called()
+            self.assertEqual((target/"Cookies").read_bytes(), b"old")
+
     def test_running_login_profile_is_never_killed_or_copied(self):
         from autodl_watcher.login import sync_login_profile_to_browser
         with tempfile.TemporaryDirectory() as directory:
@@ -233,6 +262,7 @@ class LoginSessionVerificationTest(unittest.TestCase):
              patch("autodl_watcher.login.load_config", return_value=config), \
              patch("autodl_watcher.login.interactive_login") as login, \
              patch("autodl_watcher.collectors.PlatformBrowserCollector") as collector:
+            collector.return_value.collect.return_value = []
             collector.return_value.collect.side_effect = error
             if exit_code is None:
                 main()
@@ -250,6 +280,27 @@ class LoginSessionVerificationTest(unittest.TestCase):
         statuses = self.verify_login()
         self.assertEqual([item["status"] for item in statuses], ["checking", "valid"])
         self.assertTrue(statuses[-1]["checked_at"])
+
+    def test_login_publishes_verified_hosts_and_gpu_without_another_browser(self):
+        import io
+        from contextlib import redirect_stdout
+        from autodl_watcher.config import load_config
+        from autodl_watcher.login import main
+        from autodl_watcher.models import PlatformHost
+        config = load_config(Path(__file__).parent / "fixtures/monitor.yaml")
+        host = PlatformHost("gpu-203", 1, 2, ("entry",), (("entry", 1, 2),))
+        with patch("autodl_watcher.login.load_config", return_value=config), \
+             patch("autodl_watcher.paths.prepare_application"), patch("autodl_watcher.login.interactive_login"), \
+             patch("autodl_watcher.collectors.PlatformBrowserCollector") as platform, \
+             patch("autodl_watcher.collectors.TelemetryApiCollector") as telemetry, redirect_stdout(io.StringIO()) as out:
+            platform.return_value.collect.return_value = [host]
+            platform.return_value.get_account_instances.return_value = []
+            telemetry.return_value.collect.return_value = []
+            main()
+        platform.assert_called_once()
+        platform.return_value.collect.assert_called_once()
+        self.assertIn('WATCHER_HOSTS [["entry", "1/2", "未核验"]]', out.getvalue())
+        self.assertIn('WATCHER_GPUS ', out.getvalue())
 
     def test_expired_profile_reports_invalid_without_claiming_success(self):
         from autodl_watcher.collectors import PlatformAuthenticationError

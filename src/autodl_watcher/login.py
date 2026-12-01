@@ -3,6 +3,7 @@ from __future__ import annotations  # AutoDL 登录初始化与会话恢复。
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -59,20 +60,20 @@ def _edge_process_query_script(user_data_dir: Path, *, kill: bool, close_windows
     marker = _ps_quote(str(user_data_dir))
     action = (
         "ForEach-Object { Stop-Process -Id $PSItem.ProcessId -Force "
-        "-ErrorAction SilentlyContinue }"
+        "-ErrorAction SilentlyContinue; $PSItem.ProcessId }"
         if kill
         else "Select-Object -ExpandProperty CommandLine"
     )
     if close_windows:  # 只向该专用profile所属进程发送正常关窗请求，保留浏览器写盘机会。
         action = ("ForEach-Object { $edge = Get-Process -Id $PSItem.ProcessId "
-                  "-ErrorAction SilentlyContinue; if ($edge) { $null = $edge.CloseMainWindow() } }")
+                  "-ErrorAction SilentlyContinue; if ($edge) { $null = $edge.CloseMainWindow() }; $PSItem.ProcessId }")
     return (
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         "$OutputEncoding = [Console]::OutputEncoding; "  # 明确管道编码，不依赖Windows中文代码页。
-        "$p='" + marker + "'; "
-        "Get-CimInstance Win32_Process -ErrorAction Stop | "
-        "Where-Object { $PSItem.Name -eq 'msedge.exe' -and "
-        "$PSItem.CommandLine -and $PSItem.CommandLine.Contains($p) } | "
+        "$p=[regex]::Escape('" + marker + "'); "
+        r'''$arg='(?:^|\s)(?:"--user-data-dir=' + $p + '"|--user-data-dir="' + $p + '"|--user-data-dir=' + $p + ')(?=\s|$)'; '''
+        """Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -Property ProcessId,CommandLine -ErrorAction Stop | """
+        "Where-Object { $PSItem.CommandLine -match $arg } | "
         + action
     )
 
@@ -88,7 +89,7 @@ def _powershell_executable() -> str:  # 使用系统绝对路径，GUI继承精�
     return str(executable)
 
 
-def edge_process_command_lines(user_data_dir: Path) -> list[str]:  # 读取使用指定 profile 的 Edge 进程命令行；非 Windows 返回空列表。
+def _profile_processes(user_data_dir: Path, *, kill=False, close_windows=False) -> list[str]:
     if os.name != "nt":
         return []
     completed = subprocess.run(
@@ -99,14 +100,15 @@ def edge_process_command_lines(user_data_dir: Path) -> list[str]:  # 读取使�
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            _edge_process_query_script(user_data_dir, kill=False),
+            _edge_process_query_script(user_data_dir, kill=kill, close_windows=close_windows),
         ],
         capture_output=True,  # 辅助进程输出交给 Python 读取，不单独弹终端供用户查看。
         check=False,  # 先接收字节；解码异常必须在调用线程处理，不能让读取线程自行崩溃。
         creationflags=subprocess.CREATE_NO_WINDOW,  # 只隐藏 PowerShell 辅助进程，人工登录的 Edge 窗口仍然可见。
     )
     if completed.returncode != 0:
-        raise LocalStartupError("无法查询专用 Edge 进程，已停止登录资料同步；请重试")  # 查询失败不能当成浏览器已经退出。
+        action = "请求关闭登录 Edge" if close_windows else "查询专用 Edge 进程"
+        raise LocalStartupError(f"无法{action}，已停止登录资料同步；请重试")
     try:
         output = completed.stdout.decode("utf-8")  # 与PowerShell输出约定一致，完整保留中文路径。
     except UnicodeDecodeError as exc:
@@ -114,37 +116,16 @@ def edge_process_command_lines(user_data_dir: Path) -> list[str]:  # 读取使�
     return [line.strip() for line in output.splitlines() if line.strip()]
 
 
-def terminate_profile_edge_processes(user_data_dir: Path) -> None:  # 静默关闭仅使用指定专用 profile 的 Edge 进程。
-    if os.name != "nt":
-        return
-    subprocess.run(
-        [
-            _powershell_executable(),
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            _edge_process_query_script(user_data_dir, kill=True),
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-        creationflags=subprocess.CREATE_NO_WINDOW,  # 只隐藏 PowerShell 辅助进程，人工登录的 Edge 窗口仍然可见。
-    )
+def edge_process_command_lines(user_data_dir: Path) -> list[str]:
+    return _profile_processes(user_data_dir)
 
 
-def close_profile_edge_windows(user_data_dir: Path) -> None:  # 用户确认登录后，正常关闭本程序专用Edge窗口。
-    if os.name != "nt":
-        return
-    completed = subprocess.run(
-        [_powershell_executable(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-         "-Command", _edge_process_query_script(user_data_dir, kill=False, close_windows=True)],
-        capture_output=True, check=False,  # 正常关窗仅看退出码，中文错误输出按字节接收。
-        creationflags=subprocess.CREATE_NO_WINDOW,  # 辅助进程隐藏，正常关窗交给Edge自身处理。
-    )
-    if completed.returncode != 0:
-        raise LocalStartupError("无法请求关闭登录 Edge，未同步登录资料；请手动关闭登录窗口后重试")
+def terminate_profile_edge_processes(user_data_dir: Path) -> bool:
+    return bool(_profile_processes(user_data_dir, kill=True))
+
+
+def close_profile_edge_windows(user_data_dir: Path) -> bool:
+    return bool(_profile_processes(user_data_dir, close_windows=True))
 
 
 def automation_flags_present(user_data_dir: Path) -> bool:  # 判断指定 profile 的 Edge 是否混入 Playwright/自动化启动参数。
@@ -183,8 +164,7 @@ def remove_stale_profile_locks(user_data_dir: Path) -> None:  # 在相关 Edge �
 
 
 def prepare_profile_for_exclusive_use(user_data_dir: Path) -> None:  # 彻底释放 watcher 专用 profile，避免残留 Edge/锁文件导致启动失败。
-    terminate_profile_edge_processes(user_data_dir)
-    if not wait_for_profile_edge_exit(user_data_dir):  # 未释放的 profile 不能删锁或交给另一个进程。
+    if terminate_profile_edge_processes(user_data_dir) and not wait_for_profile_edge_exit(user_data_dir):
         raise RuntimeError("专用 Edge 尚未退出，已停止操作登录资料；请关闭该窗口后重试")
     remove_stale_profile_locks(user_data_dir)
 
@@ -205,27 +185,43 @@ def launch_native_edge(
     return subprocess.Popen(command)
 
 
-def _ignore_profile_copy(_directory: str, names: list[str]) -> set[str]:  # 复制 profile 时忽略锁文件；缓存保留与否不影响登录态。
-    ignored = set()
-    for name in names:
-        if name in _PROFILE_IGNORE_NAMES or name.startswith("Singleton"):
-            ignored.add(name)
-    return ignored
-
-
 def sync_login_profile_to_browser(login_profile: Path, browser_profile: Path) -> None:  # 把纯人工登录 profile 同步为监控使用的 browser_profile。
     if not login_profile.exists():
         raise RuntimeError(f"登录 profile 不存在：{login_profile}")
 
-    close_profile_edge_windows(login_profile)  # 确认按钮负责正常关窗，不能仅等待用户已经关闭。
-    if not wait_for_profile_edge_exit(login_profile, timeout_seconds=30.0):  # 给人工登录正常写盘留出时间，不强杀源浏览器。
+    # 关窗请求已查询指定资料的进程，只有实际命中时才需要再等退出。
+    if close_profile_edge_windows(login_profile) and not wait_for_profile_edge_exit(login_profile, timeout_seconds=30.0):
         raise RuntimeError("登录 Edge 尚未退出，未同步或覆盖监控资料；请处理该窗口的关闭确认并关闭后重试")
     remove_stale_profile_locks(login_profile)  # 确认进程已退出后才移除失效锁。
     prepare_profile_for_exclusive_use(browser_profile)
 
-    if browser_profile.exists():
-        shutil.rmtree(browser_profile)
-    shutil.copytree( login_profile, browser_profile, ignore=_ignore_profile_copy, )
+    emit_session("checking", "正在同步登录资料")
+
+    def ignore(directory, names):
+        relative = Path(directory).relative_to(login_profile)
+        ignored = {name for name in names if name in _PROFILE_IGNORE_NAMES or name.startswith("Singleton")}
+        # 仅跳过 Edge 可重建的浏览/着色缓存。Cookies、站点存储及其下的同名目录照常交接。
+        if not relative.parts:
+            ignored.update({"ShaderCache", "GrShaderCache", "GraphiteDawnCache"})
+        elif len(relative.parts) == 1 and (relative.name == "Default" or relative.name.startswith("Profile ")):
+            ignored.update({"Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"})
+        return ignored
+
+    # 先完整复制再换入，复制失败时仍能使用原来的监控资料。
+    with tempfile.TemporaryDirectory(dir=browser_profile.parent, prefix=".login-sync-") as staging:
+        fresh = Path(staging) / "profile"
+        previous = Path(staging + ".previous")
+        shutil.copytree(login_profile, fresh, ignore=ignore)
+        if browser_profile.exists():
+            browser_profile.rename(previous)
+        try:
+            fresh.rename(browser_profile)
+        except OSError:
+            if previous.exists():
+                previous.rename(browser_profile)
+            raise
+        if previous.exists():
+            shutil.rmtree(previous)
 
 
 def _notify_login_required() -> None:  # Windows 下播放提示音；失败不影响登录流程。
@@ -294,7 +290,9 @@ def interactive_login(config: AppConfig | None = None, *, reason: str = "manual"
             prepare_profile_for_exclusive_use(clean_profile)
             raise RuntimeError( "普通 Edge 仍检测到自动化启动参数。为避免验证码继续失败，已主动停止登录。" )
 
-    input("\n登录完成后按 Enter，正常关闭专用 Edge 并同步：")
+    # 桌面送入的换行不会回显。先结束提示行，确保后续协议消息独占一行。
+    print("登录完成后按 Enter，或点击“完成登录并关闭窗口”。", flush=True)
+    input()
     emit_session("checking", "正在正常关闭登录 Edge，等待保存登录资料")  # 与认证失败区分，避免仍显示上一次过期结果。
     sync_login_profile_to_browser(clean_profile, browser_profile)
     print("登录资料已同步，实际会话状态仍待接口核验。")
@@ -303,6 +301,7 @@ def interactive_login(config: AppConfig | None = None, *, reason: str = "manual"
 
 def main() -> None:
     from .collectors import PlatformAuthenticationError, PlatformBrowserCollector, PlatformTransientError
+    from .discovery import publish_resources
 
     collector = None
     try:
@@ -312,13 +311,11 @@ def main() -> None:
         interactive_login(config, reason="manual")
         emit_session("checking", "正在核验同步后的登录会话")
         collector = PlatformBrowserCollector(config.platform)
-        collector.collect()  # 复制Cookie不是登录成功，必须由真实主机接口确认。
-        emit_session("valid", "登录会话有效，已通过实际接口核验")
+        publish_resources(config, collector)
     except LocalStartupError as exc:
         emit_session("unknown", f"本地启动失败：{exc}")
         raise SystemExit(5) from None
-    except PlatformAuthenticationError as exc:
-        emit_session("invalid", f"登录会话失效，请重新登录：{exc}")
+    except PlatformAuthenticationError:
         raise SystemExit(3) from None
     except PlatformTransientError as exc:
         emit_session("unknown", f"网络或响应异常，无法确认会话：{exc}")

@@ -8,6 +8,7 @@ import threading
 import time
 
 from .network_attribution import parse_observation
+from .session import write_worker_line
 
 NETWORK_PREFIX = "WATCHER_NETWORK "  # worker向GUI发送脱敏观察事件，不写监控日志。
 _observer = None
@@ -22,7 +23,7 @@ def set_observer(callback):
 
 
 def emit_observation(value):
-    print(NETWORK_PREFIX + json.dumps(value, ensure_ascii=False), flush=True)
+    write_worker_line(NETWORK_PREFIX + json.dumps(value, ensure_ascii=False))
 
 
 def publish(url, purpose, **fields):

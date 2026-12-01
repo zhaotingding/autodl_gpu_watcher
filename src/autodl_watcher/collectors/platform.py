@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from playwright.sync_api import BrowserContext, Error as PlaywrightError, Page, Playwright, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
@@ -15,6 +16,7 @@ from ..config import PlatformConfig
 from ..login import prepare_profile_for_exclusive_use
 from ..models import OccupancyRecord, PlatformHost
 from ..network_activity import observe_playwright
+from ..session import write_worker_line
 
 
 _MACHINE_PATTERN = re.compile(r"^autodl-(\d+)-\d+$", re.IGNORECASE)  # 匹配 autodl-202-2 → 提取 202（物理主机号）
@@ -269,7 +271,7 @@ class PlatformBrowserCollector:  # AutoDL 平台数据采集器 — 通过 Playw
                     session.detach()
                 except PlaywrightError:
                     pass
-            print("浏览器统计请求过滤未启用；平台采集继续，连接详情仍按实际观测显示。", flush=True)
+            write_worker_line("浏览器统计请求过滤未启用；平台采集继续，连接详情仍按实际观测显示。")
 
     def close(self) -> None:  # 关闭浏览器并释放所有资源。
         context = self._context
@@ -292,10 +294,22 @@ class PlatformBrowserCollector:  # AutoDL 平台数据采集器 — 通过 Playw
             except Exception:
                 pass
 
-    @staticmethod
-    def _url_is_login(url: str) -> bool:  # 只根据明确 URL 证据判断是否已进入登录页。
-        value = (url or "").lower()
-        return "/login" in value and "autodl.com" in value
+    def _url_is_login(self, url: str) -> bool:
+        address = urlsplit(url)
+        host = address.hostname or ""
+        configured = urlsplit(self.config.page_url)
+        platform = ((address.scheme, address.netloc) == (configured.scheme, configured.netloc)
+                    or host == "autodl.com" or host.endswith(".autodl.com"))
+        return address.scheme in {"http", "https"} and platform and address.path.rstrip("/").lower() == "/login"
+
+    def _wait_for_list_or_login(self, page, event):
+        # 同时留意主框架的登录跳转（含页面内路由）和原请求。等待只分发浏览器事件。
+        while True:
+            if self._url_is_login(page.url):
+                raise PlatformAuthenticationError("AutoDL 已跳转到登录页")
+            if event.is_done():
+                return  # 响应或原有超时均交给 expect_response / expect_request 处理。
+            page.wait_for_timeout(100)
 
     def _capture_platform_request(self, request: Any) -> None:  # 捕获 machine/list 请求的 Authorization 和请求体，仅保存在内存。
         try:
@@ -393,14 +407,15 @@ class PlatformBrowserCollector:  # AutoDL 平台数据采集器 — 通过 Playw
         try:
             with self._page.expect_response( is_target, timeout=self.config.response_timeout_seconds * 1000, ) as response_info:
                 if self._page.url == "about:blank":
-                    self._page.goto(self.config.page_url, wait_until="domcontentloaded")
+                    self._page.goto(self.config.page_url, wait_until="commit", timeout=self.config.response_timeout_seconds * 1000)
                 else:
-                    self._page.reload(wait_until="domcontentloaded")
+                    self._page.reload(wait_until="commit", timeout=self.config.response_timeout_seconds * 1000)
+                self._wait_for_list_or_login(self._page, response_info)
             return self._parse_machine_list_response(response_info.value)
         except (PlaywrightError, PlatformTransientError) as exc:  # 超时、响应体丢失或传输失败均走有限只读恢复。
             current_url = self._page.url
             if self._url_is_login(current_url):
-                raise PlatformAuthenticationError( f"AutoDL 已跳转到登录页：{current_url}" ) from exc
+                raise PlatformAuthenticationError("AutoDL 已跳转到登录页") from exc
 
             if self._context is not None and self._authorization and self._machine_list_payload is not None:  # 用新 API 响应恢复读取，避免复用已丢失的浏览器响应体。
                 try:
@@ -504,8 +519,9 @@ class PlatformBrowserCollector:  # AutoDL 平台数据采集器 — 通过 Playw
                     ) as request_info:
                         page.goto(
                             f"{self.config.api_base_url.rstrip('/')}/console/instance",
-                            wait_until="domcontentloaded",
+                            wait_until="commit", timeout=self.config.response_timeout_seconds * 1000,
                         )
+                        self._wait_for_list_or_login(page, request_info)
                     request_payload = request_info.value.post_data_json
                 except PlaywrightTimeoutError as exc:
                     if self._url_is_login(page.url):

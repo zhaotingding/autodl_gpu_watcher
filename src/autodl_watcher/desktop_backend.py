@@ -73,7 +73,7 @@ class DesktopAI(AIService):
 
 
 class DesktopBackend:
-    def __init__(self, root=None, *, popen=subprocess.Popen, start_scheduler=True):
+    def __init__(self, root=None, *, popen=subprocess.Popen, start_scheduler=True, platform_changed=lambda: None):
         self.root = prepare_application(root or application_root())
         self.local = self.root / ".ui"
         self.local.mkdir(exist_ok=True)
@@ -92,6 +92,7 @@ class DesktopBackend:
         desktop_pid = os.environ.get("AUTODL_DESKTOP_PID", "")
         self.network = NetworkMonitor(root_pid=int(desktop_pid) if desktop_pid else os.getpid())
         self._previous_observer = set_observer(self.network.add_observation)
+        self.platform_changed = platform_changed
         self.logs = deque(maxlen=2000)
         self.log_sequence = 0
         self.session = dict(status="unknown", message="会话尚未核验", checked_at="")
@@ -101,6 +102,7 @@ class DesktopBackend:
         self.gpu_snapshot = dict(samples=[], error="尚未采样")
         self.process = None
         self.job = ""
+        self.login_finishing = False
         self.status = "等待配置或开始监控"
         self.closing = False
         self.closed = False
@@ -155,6 +157,7 @@ class DesktopBackend:
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         self.process, self.job = process, task
+        self.login_finishing = False
         if task in {"login", "discover"}:
             self.power_account = None
             self.release_candidates = []
@@ -179,9 +182,11 @@ class DesktopBackend:
             with self._lock:
                 if self.process is process:
                     self.process, self.job = None, ""
+                    self.login_finishing = False
                     if self.session["status"] == "checking":
                         self.session.update(status="unknown", message="后台结束，接口核验未完成")
                     self.status = "任务已结束" if result == 0 else "任务失败，请查看实时输出"
+            self.platform_changed()
 
     def accept_line(self, line):
         with self._lock:
@@ -189,6 +194,8 @@ class DesktopBackend:
                 self.network.add_observation(json.loads(line[len(NETWORK_PREFIX):]))
             elif line.startswith(SESSION_PREFIX):
                 self.session = json.loads(line[len(SESSION_PREFIX):])
+                if self.job in {"login", "discover"}:
+                    self.status = self.session["message"]
                 if self.session.get("account") or self.session.get("status") in {"invalid", "unknown"}:
                     self.power_account = self.session.get("account")
                     self.release_candidates = self.session.get("release_candidates", [])
@@ -210,6 +217,8 @@ class DesktopBackend:
                 self._append(text, "error" if any(word in text.lower() for word in ("失败", "error", "断开", "失效")) else "normal")
                 if line.startswith("WATCHER_STATUS "):
                     self.status = text
+        if line.startswith((SESSION_PREFIX, HOSTS_PREFIX, GPU_PREFIX)):
+            self.platform_changed()  # 只提示桌面读取最新内存快照，释放锁后再发送。
 
     def _public_preferences(self):
         values = {key: self.preferences.get(key) for key in ("user", "poll", "entry", "live", "convert_no_gpu", "ui")}
@@ -271,7 +280,8 @@ class DesktopBackend:
             choice = (self.preferences.get("ui") or {}).get("theme", "dark")
             state = {"app": {"name": "Auto算力与训练调度", "version": __version__, "python": project_python(), "root": str(self.root)},
                 "theme": choice if choice in {"dark", "light"} else "dark", "session": dict(self.session),
-                "worker": {"job": self.job, "running": self.process is not None, "status": self.status},
+                "worker": {"job": self.job, "running": self.process is not None, "status": self.status,
+                           "login_finishing": self.login_finishing},
                 "servers": [], "closing": self.closing}
             for server in self.servers:
                 status = self.training.status(server.id)
@@ -518,9 +528,12 @@ class DesktopBackend:
             with self._lock:
                 if self.process is None or self.job != "login" or self.process.poll() is not None:
                     raise ValueError("没有等待完成的登录任务")
-                self.process.stdin.write("\n")
-                self.process.stdin.flush()
-                self.status = "正在正常关闭登录窗口并核验会话"
+                if not self.login_finishing:
+                    self.process.stdin.write("\n")
+                    self.process.stdin.flush()
+                    self.login_finishing = True
+                    self.status = "正在关闭登录 Edge"
+                    self.session = dict(status="checking", message=self.status, checked_at="")
             return {"checking": True}
         if method in {"training.start", "training.stop", "training.check_health"}:
             with self._lock:
@@ -666,7 +679,7 @@ def main():
         check_environment()  # Electron显式解释器入口同样检查专用Conda及依赖实际来源。
         if installed_runtime() and args.root is not None and args.root.resolve() != application_root().resolve():
             raise ValueError("安装版资料目录由主程序指定，--root与已选择的资料目录不一致")
-        backend = DesktopBackend(args.root)
+        backend = DesktopBackend(args.root, platform_changed=lambda: send({"event": "platform.changed"}))
     except Exception as exc:
         send({"event": "backend.error", "data": {"message": excerpt(str(exc))}})
         raise SystemExit(2) from None  # 配置读取失败有具体消息，不让桌面只看到退出码。

@@ -45,6 +45,7 @@
 - 用户点击“完成登录并关闭窗口”后，只向源profile所属Edge请求正常关闭，再等待正常退出（当前上限30秒）；按钮不能只发送Enter后等待。不要强杀刚认证的源进程。原生启动使用 `--disable-background-mode`，避免后台模式阻碍退出。
 - 源仍未退出、旧目标仍占用或进程查询失败时，停止同步与删锁；源等待失败时不覆盖旧目标。不能把查询失败的空结果当成退出证据。
 - 同步完成仍为checking，真实主机接口通过才发valid；认证错误为invalid，资料占用/本地组件错误为unknown。保留GUI从过期到重新核验的消息顺序。
+- 桌面通过管道确认登录，终端提示与 `WATCHER_SESSION` 各占一行。2026-12-01 隔离验证覆盖重复点击、只复制完成后换入资料、浏览器跳转登录页和主机首批结果。登录核验与手动刷新共用一次主机列表读取，先发布入口、空位及待核验资格，再分别补充 GPU 快照和账号实例资格。采集站失败只更新 GPU 状态。回归见 `tests/test_login.py`、`tests/test_collectors.py` 和 `tests/test_gui.py`。
 
 已验证：旧代码确认后两次强杀源profile且忽略退出等待失败；新增回归先在旧实现失败。最终离线回归413项通过，登录与GUI相关42项通过。全新临时Edge离线写入虚拟localStorage认证数据，正常关闭、实际同步，经PlatformBrowserCollector.start重开后读回一致，临时资料已删除。GUI子进程回归覆盖invalid→checking→valid。
 
