@@ -8,6 +8,7 @@ name = "autodl-gpu-watcher"
 dynamic = ["version"]
 description = "Auto compute and training scheduler"
 requires-python = ">=3.10"
+license = { text = "Proprietary" }
 dependencies = [
   "PyYAML>=6.0,<7",
   "python-dotenv>=1.0,<2",

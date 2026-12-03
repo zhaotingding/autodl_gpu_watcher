@@ -34,7 +34,7 @@ platform:
   proxy_bypass_list: "private.autodl.com;*.autodl.com;<local>"
   # 同一物理主机可能有多个登录入口；取各入口 idle 的最大值，不相加。
   # gpu.idle/gpu.total 表示平台视角下可分配 GPU ID 数/总 GPU ID 数。
-  # 直接 SSH 任务可能未被平台计入，所以最终仍以资源监控页的 GPU INDEX 显存为准。
+  # 平台空位、实例身份与实时占用分别核验；显存和利用率用于展示。
   aggregation: "max"
 
 telemetry:

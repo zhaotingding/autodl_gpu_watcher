@@ -7,7 +7,7 @@ jobs:  # 定义需要执行的任务。
     runs-on: windows-latest  # 在 GitHub 提供的 Windows 云端机器上运行。
     strategy:  # 定义任务如何按不同配置展开。
       matrix:  # 测试矩阵：为列表中的每个 Python 版本独立运行一份任务。
-        python: ['3.10', '3.12']  # 当前要检查的 Python 版本。
+        python: ['3.10', '3.11', '3.12']  # 当前要检查的 Python 版本。
     defaults:  # 下面各步骤共用的默认设置。
       run:  # 这些默认设置作用于执行命令的步骤。
         shell: pwsh  # 使用 PowerShell 7 执行命令。
@@ -45,6 +45,14 @@ jobs:  # 定义需要执行的任务。
           npm.cmd ci --prefix desktop
           npm.cmd run setup-runtime --prefix desktop
           conda run -n auto-gpu --no-capture-output node tests/electron_smoke.cjs
+          conda run -n auto-gpu --no-capture-output node tests/electron_smoke.cjs --source-entry
+
+      - name: 检查资料根、安装迁移、卸载及签名更新
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm.cmd test --prefix desktop
+          ./tests/test_installer_relocation.ps1
+          ./tests/test_installer_uninstall.ps1
 
       - name: Build wheel  # 第三步：检查项目能否构建为标准 Python 安装包。
         run: |
