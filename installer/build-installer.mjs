@@ -77,7 +77,7 @@ const config = {
   electronVersion: manifest.devDependencies.electron,
   ...(electronDist ? { electronDist } : {}),
   directories: { output, buildResources: path.dirname(icon) },
-  files: ['main.cjs', 'preload.cjs', 'index.html', 'renderer.js', 'styles.css',
+  files: ['main.cjs', 'backend-lifecycle.cjs', 'preload.cjs', 'index.html', 'renderer.js', 'styles.css',
     { from: installer, to: 'installer', filter: ['update.cjs', 'installed-profile.cjs', 'signed-feed.cjs'] }],
   extraResources: [
     { from: backend, to: 'backend' },

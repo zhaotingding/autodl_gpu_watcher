@@ -2,8 +2,6 @@
 import ctypes
 from pathlib import Path
 import tempfile
-import tkinter as tk
-from tkinter import ttk
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -13,7 +11,6 @@ import requests
 from autodl_watcher import ai_credentials, telemetry_auth
 from autodl_watcher.collectors.telemetry import TelemetryApiCollector, TelemetryAuthenticationRequired, TelemetryUnavailable
 from autodl_watcher.yaml_settings import read_settings, write_settings
-from autodl_watcher.settings_ui import GlobalSettings
 
 
 ENDPOINT = "https://gpu.example.invalid/api/latest?token=private-query"
@@ -160,23 +157,3 @@ class TelemetryAuthTest(unittest.TestCase):
         with patch.object(ai_credentials, "save_secret") as save:
             ai_credentials.save("https://ai.example.invalid/v1", "  key-value  ")
         save.assert_called_once_with("llm", "https://ai.example.invalid/v1", "key-value")
-
-    def test_settings_password_input_is_masked_without_reading_saved_secret(self):
-        root = tk.Tk()
-        root.withdraw()
-        try:
-            parent = ttk.Frame(root)
-            host = SimpleNamespace(app=SimpleNamespace(config=SimpleNamespace(
-                telemetry=SimpleNamespace(endpoint=ENDPOINT)), local=self.root / ".ui"),
-                save_telemetry_settings=lambda: None, delete_telemetry_password=lambda: None)
-            with patch.object(ai_credentials, "read_secret") as read:
-                GlobalSettings.build_telemetry_settings(host, parent)
-            entries = [child for box in parent.winfo_children() for child in box.winfo_children()
-                       if isinstance(child, ttk.Entry)]
-            password_entry = next(child for child in entries
-                                  if str(child.cget("textvariable")) == str(host.telemetry_password))
-            self.assertEqual(password_entry.cget("show"), "●")
-            self.assertEqual(host.telemetry_password.get(), "")
-            read.assert_not_called()
-        finally:
-            root.destroy()

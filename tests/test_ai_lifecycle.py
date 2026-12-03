@@ -1,8 +1,6 @@
 """请求退出和结果落盘均在隔离目录测试，不连接模型或用户账本。"""
 from pathlib import Path
 import tempfile
-import shutil
-import tkinter as tk
 import threading
 import time
 import unittest
@@ -257,53 +255,6 @@ class AILifecycleTest(unittest.TestCase):
             self.assertLess(time.monotonic() - before, .1)
             self.release.set(); self.wait_for(ai.shutdown_complete)
         self.assertEqual(len(ai.usage.records()), 1)
-
-
-class AIGuiShutdownTest(unittest.TestCase):
-    def test_actual_window_close_waits_for_billing_without_ai_tick_or_poll(self):
-        from autodl_watcher import gui
-        with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
-            shutil.copyfile(Path(__file__).parent / "fixtures/monitor.yaml", folder / "config.yaml")
-            started, release, request_ended, destroyed = (threading.Event() for _ in range(4))
-            def analyzer(config, source, pid, control=None):
-                started.set()
-                release.wait(4)
-                request_ended.set()
-                return {"profile": RESULT, "call": interrupted_call(settings(CONFIG_PRICE), time.time())}
-            with patch.object(gui, "ROOT", folder), patch.object(gui.WatcherWindow, "refresh"), patch("autodl_watcher.training_ai_ui.analyze", side_effect=analyzer) as api:
-                root = tk.Tk(); root.withdraw()
-                window = gui.WatcherWindow(root)
-                window.icons.sync_executable = lambda: None
-                server = TrainingServer("s", "server", "mock-host")
-                window.training.register(server)
-                card = {"key": "boot:10:20", "pid": 10, "log_path": "/mock/train.log"}
-                ai = window.training.ai
-                ai.generate("s", card, SOURCE, CONFIG_PRICE)
-                self.assertTrue(started.wait(1))
-                original_destroy = root.destroy
-                def destroy():
-                    destroyed.set(); original_destroy()
-                root.destroy = destroy
-                try:
-                    with patch.object(ai, "tick", side_effect=AssertionError("closing must not tick")), patch.object(ai, "poll", side_effect=AssertionError("billing must not require UI poll")):
-                        before = time.monotonic(); window.close()
-                        self.assertLess(time.monotonic() - before, .2)
-                        self.assertFalse(destroyed.is_set())
-                        release.set()
-                        due = time.monotonic() + 3
-                        while not destroyed.is_set() and time.monotonic() < due:
-                            root.update(); time.sleep(.01)
-                    self.assertTrue(destroyed.is_set())
-                    self.assertEqual(len(ai.usage.records()), 1)
-                    self.assertTrue(ai.store.entries[task_identity(server, card)]["profile"])
-                    api.assert_called_once()
-                finally:
-                    release.set(); request_ended.wait(1)
-                    if not destroyed.is_set():
-                        for timer in root.tk.call("after", "info"):
-                            root.after_cancel(timer)
-                        original_destroy()
 
 
 if __name__ == "__main__":

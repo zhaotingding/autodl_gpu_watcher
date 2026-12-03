@@ -1,6 +1,6 @@
 # 训练发现、进度与SSH
 
-适用本项目SSH只读采集、任务身份、默认日志进度和固定服务器页面，不授权启动或终止模型训练。2026-11-16核对默认Electron的`desktop_backend.py`继续复用TrainingService，界面调用`training.start/stop`仅控制监控。旧Tk尺寸、控件和窗口测试只在`--legacy-tk`适用；服务契约不随界面迁移重写。2026-10-31等历史实际／模拟状态按原记录保留。证据前缀见 [Windows与资料维护](../../autodl-maintenance/references/windows-and-data.md#历史证据定位)。
+适用本项目SSH只读采集、任务身份、默认日志进度和固定服务器页面，不授权启动或终止模型训练。2026-11-16核对默认Electron的`desktop_backend.py`继续复用TrainingService，界面调用`training.start/stop`仅控制监控。旧 Tk 尺寸及窗口测试属于 v1.2.0 及更早版本的证据。2026-10-31等历史实际／模拟状态按原记录保留。证据前缀见 [Windows与资料维护](../../autodl-maintenance/references/windows-and-data.md#历史证据定位)。
 
 ## 任务身份、发现与显存
 

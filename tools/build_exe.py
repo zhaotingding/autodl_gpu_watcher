@@ -14,12 +14,10 @@ def main(stage_only=False, icon=None):  # 保留旧参数兼容；所有构建�
     folder.mkdir(parents=True, exist_ok=True)
     icon_path = None
     if icon:
-        sys.path.insert(0, str(ROOT / "src"))
-        from autodl_watcher.app_icon import load_icon
+        from autodl_watcher.icon_assets import load_icon
         data, _, _ = load_icon(icon)
         icon_path = folder / "application.ico"
         icon_path.write_bytes(data)
-    sys.path.insert(0, str(ROOT / "src"))
     from autodl_watcher import __version__
     version_path = folder / "version.txt"
     version_tuple = tuple(map(int, __version__.split("."))) + (0,) * (4 - len(__version__.split(".")))

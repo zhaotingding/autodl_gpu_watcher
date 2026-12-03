@@ -61,23 +61,9 @@ class PortableStartupTest(unittest.TestCase):
             self.assertEqual(local.read_bytes(), original)
             self.assertFalse((root / "config.yaml").exists())
 
-    def test_tk_missing_has_actionable_message_and_failing_status(self):
-        real_import = __import__
-        def without_tk(name, *args, **kwargs):
-            if name == "tkinter":
-                raise ImportError("tk missing")
-            return real_import(name, *args, **kwargs)
-        with tempfile.TemporaryDirectory() as directory:
-            with patch("builtins.__import__", side_effect=without_tk), \
-                 patch.object(launcher, "check_environment", return_value={}), \
-                 patch.object(sys, "argv", ["autodl-watcher", "--legacy-tk"]), \
-                 patch.object(launcher.ctypes, "windll", create=True) as windows:
-                with self.assertRaises(SystemExit) as exc:
-                    launcher.gui_main(root=Path(directory))
-                self.assertEqual(exc.exception.code, 1)
-                log = (Path(directory) / ".ui/startup.log").read_text(encoding="utf-8")
-                self.assertIn("Tcl/Tk", log)
-                self.assertIn("python3-tk", log)
+    def test_retired_tk_switch_reports_the_electron_entry(self):
+        with patch.object(sys, "argv", ["autodl-watcher", "--legacy-tk"]), self.assertRaisesRegex(SystemExit, "Electron"):
+            launcher.gui_main()
 
     def test_repository_sample_matches_packaged_defaults(self):
         root = Path(__file__).resolve().parents[1]

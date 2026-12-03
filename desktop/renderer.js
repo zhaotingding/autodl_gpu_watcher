@@ -418,11 +418,15 @@ function taskCard(card, server) {
   const progress = card.progress || {};
   const completed = progress.completed ? progress.total_epochs : Math.max(0, Number(progress.epoch || 1) - 1);
   const level = ["success", "warning", "error", "idle"].includes(card.level) ? card.level : "warning";
-  const memory = card.gpu_memory_mb == null ? "显存待核验" : `显存 ${number(card.gpu_memory_mb / 1024, 2)} GiB`;
+  let memory = "显存待核验";
+  if (!card.alive) memory = "显存 —（已退出）";
+  else if (card.gpu_memory_mb != null) memory = `显存 ${number(card.gpu_memory_mb / 1024, 2)} GiB`;
+  else if (progress.peak_memory_bytes != null) memory = `日志显存峰值 ${number(progress.peak_memory_bytes / 1024 ** 3, 2)} GiB`;
+  const rawEpoch = progress.raw_epoch != null && progress.raw_epoch !== progress.epoch ? `（日志 ${number(progress.raw_epoch)}）` : "";
   return `<article class="task-card ${level}"><div class="task-header"><h3>${escapeHtml(card.name)}</h3><span class="task-status">${escapeHtml(card.status)}</span></div>
     <div class="task-meta"><span>PID ${escapeHtml(card.pid)}</span><span>用户 ${escapeHtml(card.user || "—")}</span><span>GPU ${(card.gpu_indices || []).map((index) => `#${escapeHtml(index)}`).join(", ") || "待确认"}</span><span>${memory}</span><span>最近进展 ${clock(card.advanced_at)}</span></div>
     <div class="task-meta"><span>开始 ${dateTime(card.started_at)}</span><span>已运行 ${elapsed(card.started_at, card.last_alive_at)}</span>${card.tmux_session ? `<span>tmux ${escapeHtml(card.tmux_session)}</span>` : ""}</div>
-    <div class="task-progress"><span class="subtle">Epoch ${number(progress.epoch)} / ${number(progress.total_epochs)} · Step ${number(progress.step)}${progress.total_steps ? ` / ${number(progress.total_steps)}` : ""}</span>${progress.total_epochs ? `<progress class="epoch-meter" max="${Number(progress.total_epochs)}" value="${completed}"></progress>` : ""}</div>
+    <div class="task-progress"><span class="subtle">Epoch ${number(progress.epoch)}${rawEpoch} / ${number(progress.total_epochs)} · Step ${number(progress.step)}${progress.total_steps ? ` / ${number(progress.total_steps)}` : ""}</span>${progress.total_epochs ? `<progress class="epoch-meter" max="${Number(progress.total_epochs)}" value="${completed}"></progress>` : ""}</div>
     ${metricLine("训练", progress.train)}${Object.entries(progress.tests || {}).map(([dataset, summary]) => metricLine(`测试 ${dataset}`, summary)).join("")}${Object.keys(progress.observations?.metrics || {}).length ? metricLine("其它指标", progress.observations) : ""}
     ${progress.phase === "unknown" ? `<pre class="preview">${escapeHtml(card.preview || "没有可读输出")}</pre>` : ""}${progress.error ? `<pre class="preview error-text">${escapeHtml(progress.error)}</pre>` : ""}
     <div class="task-actions"><span class="subtle ${String(card.rule_status).includes("不适用") ? "warning-text" : ""}">${escapeHtml(card.rule_status || "默认监控")}</span><div class="actions-group">${button("ai-explain", "生成 / 更新规则", `data-task="${escapeHtml(card.key)}"`)}${button("training-log", "训练原日志", `data-task="${escapeHtml(card.key)}"`)}</div></div></article>`;

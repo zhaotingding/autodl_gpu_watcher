@@ -101,13 +101,14 @@ class CondaLauncherTest(unittest.TestCase):
                     spawn.assert_not_called()  # 缺环境或依赖时不启动业务，也不悄悄换环境。
 
     def test_success_checks_then_launches_same_conda_with_forwarded_options(self):
-        report = subprocess.CompletedProcess([], 0, stdout=json.dumps({"environment": "auto-gpu"}), stderr="")
+        report = subprocess.CompletedProcess([], 0, stdout=json.dumps({"environment": "auto-gpu", "python": sys.executable}), stderr="")
         with patch("subprocess.run", return_value=report) as check, patch("subprocess.Popen") as spawn:
             self.start(["--debug"])
         expected = [str(self.manager.resolve()), "run", "-n", "auto-gpu", "--no-capture-output",
                     "python", "-s", str(self.root / "tools/gui_entry.py")]
         self.assertEqual(check.call_args.args[0], [*expected, "--check-environment"])
         self.assertEqual(spawn.call_args.args[0], [*expected, "--debug"])
+        self.assertEqual(spawn.call_args.kwargs["env"]["AUTODL_PREFLIGHT_PYTHON"], sys.executable)
         self.assertEqual(check.call_args.kwargs["env"], spawn.call_args.kwargs["env"])
         self.assertEqual(spawn.call_args.kwargs["cwd"], self.root)
         self.assertEqual(spawn.call_args.kwargs["stdin"], subprocess.DEVNULL)

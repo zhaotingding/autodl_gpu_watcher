@@ -14,7 +14,7 @@ from autodl_watcher.training_events import parse_progress
 from autodl_watcher.training_ai import AnalysisError
 from autodl_watcher.training_rules import validate_profile, parse_rules, RuleStore, task_identity
 from autodl_watcher.training_service import TrainingService
-from autodl_watcher.training_ai_ui import AIAssistant
+from autodl_watcher.desktop_backend import DesktopAI
 from test_training import snapshot
 
 LINE='ITER {"pid":10,"round":2,"count":40,"stats":{"Dice":0.81,"PSNR":32.1}}'
@@ -165,11 +165,19 @@ class RuleEngineTest(unittest.TestCase):
 
 
 class RuleAutomationTest(unittest.TestCase):
+    def analyze(self, *args, **kwargs):
+        raise AssertionError("规则回归只使用本用例提供的模拟 API")
+
+    def desktop_ai(self):
+        assistant = DesktopAI(self.path, self.service)
+        assistant.analyzer = lambda *args, **kwargs: self.analyze(*args, **kwargs)
+        return assistant
+
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.path=Path(self.temp.name)/'ai.yaml'
         self.path.write_text(json.dumps({'base_url':'https://example.com/v1','model':'test','auto_generate':True}))
         self.service=TrainingService(queue.Queue())
-        self.ai=AIAssistant(None,self.path,self.service);self.service.ai=self.ai
+        self.ai=self.desktop_ai();self.service.ai=self.ai
         self.server=TrainingServer('s','s','host');self.service.register(self.server)
         state=self.service.states['s'];state['active']=True;state['snapshot']=state['tracker'].update(snapshot(LINE))
 
@@ -178,28 +186,28 @@ class RuleAutomationTest(unittest.TestCase):
     def wait(self):
         deadline=time.monotonic()+3
         while self.ai.busy and time.monotonic()<deadline:
-            self.ai.poll();time.sleep(.01)
-        self.assertFalse(self.ai.busy);self.ai.poll();wait_training(self.service)
+            self.ai.tick();time.sleep(.01)
+        self.assertFalse(self.ai.busy);self.ai.tick();wait_training(self.service)
 
     def test_auto_once_reuse_after_reload_and_apply_to_card(self):
-        with patch('autodl_watcher.training_ai_ui.analyze',return_value={'profile':PROFILE,'service_tier':'flex'}) as api:
+        with patch.object(self, 'analyze',return_value={'profile':PROFILE,'service_tier':'flex'}) as api:
             stamp=self.service.states['s']['snapshot']['received_at']
             self.ai.tick();self.wait()
             for _ in range(10):self.ai.tick()
             self.assertEqual(api.call_count,1)
             self.assertEqual(self.service.states['s']['snapshot']['received_at'],stamp)
-            self.ai=AIAssistant(None,self.path,self.service);self.service.ai=self.ai
-            self.ai.tick();self.assertFalse(self.ai.busy);self.ai.poll();wait_training(self.service);self.assertEqual(api.call_count,1)
+            self.ai=self.desktop_ai();self.service.ai=self.ai
+            self.ai.tick();self.assertFalse(self.ai.busy);self.ai.tick();wait_training(self.service);self.assertEqual(api.call_count,1)
             self.service.reparse('s');wait_training(self.service)
             self.assertIn('专用规则已启用',self.service.states['s']['snapshot']['cards'][0]['rule_status'])
 
     def test_failure_not_repeated_each_sample_or_restart(self):
-        with patch('autodl_watcher.training_ai_ui.analyze',side_effect=AnalysisError('HTTP 429')) as api:
+        with patch.object(self, 'analyze',side_effect=AnalysisError('HTTP 429')) as api:
             self.ai.tick();self.wait()
             for _ in range(10):self.ai.tick()
             self.assertEqual(api.call_count,1)
             self.assertIn('429',self.service.states['s']['snapshot']['cards'][0]['rule_status'])
-            self.ai=AIAssistant(None,self.path,self.service);self.service.ai=self.ai
+            self.ai=self.desktop_ai();self.service.ai=self.ai
             self.ai.tick();self.assertEqual(api.call_count,1)
 
     def test_failed_manual_update_preserves_applied_rule_during_request_and_after_restart(self):
@@ -211,8 +219,8 @@ class RuleAutomationTest(unittest.TestCase):
         def fail(*args, **kwargs):
             release.wait(3)
             raise AnalysisError('AI返回空规则')
-        with patch('autodl_watcher.training_ai_ui.analyze',side_effect=fail) as api:
-            self.ai.generate('s',card,LINE);wait_training(self.service)
+        with patch.object(self, 'analyze',side_effect=fail) as api:
+            self.ai.generate(self.server,card,LINE);self.service.reparse('s');wait_training(self.service)
             current=self.service.states['s']['snapshot']['cards'][0]
             self.assertIn('专用规则已启用',current['rule_status'])
             self.assertEqual(current['progress']['step'],40)
@@ -220,8 +228,8 @@ class RuleAutomationTest(unittest.TestCase):
             current=self.service.states['s']['snapshot']['cards'][0]
             self.assertIn('保留原专用规则',current['rule_status'])
             self.assertNotIn('继续默认监控',current['rule_status'])
-            self.assertEqual(self.ai.entry('s',card)['profile'],PROFILE)
-            self.ai=AIAssistant(None,self.path,self.service);self.service.ai=self.ai
+            self.assertEqual(self.ai.rule_entry(self.server,card)['profile'],PROFILE)
+            self.ai=self.desktop_ai();self.service.ai=self.ai
             for _ in range(5):self.ai.tick()
             api.assert_called_once()
             self.service.states['s']['snapshot']=self.service.states['s']['tracker'].update(snapshot(LINE.replace('40','80')))
@@ -230,17 +238,17 @@ class RuleAutomationTest(unittest.TestCase):
     def test_empty_ai_local_fallback_does_not_replace_existing_ai_profile(self):
         card=self.service.states['s']['snapshot']['cards'][0]
         self.ai.store.put(task_identity(self.server,card),{'profile':PROFILE,'log_path':card['log_path']})
-        with patch('autodl_watcher.training_ai_ui.analyze',return_value={'profile':{'name':'local','rules':[]},'rule_origin':'local'}) as api:
-            self.ai.generate('s',card,LINE);self.wait()
-        self.assertEqual(self.ai.entry('s',card)['profile'],PROFILE)
+        with patch.object(self, 'analyze',return_value={'profile':{'name':'local','rules':[]},'rule_origin':'local'}) as api:
+            self.ai.generate(self.server,card,LINE);self.wait()
+        self.assertEqual(self.ai.rule_entry(self.server,card)['profile'],PROFILE)
         self.assertIn('保留原专用规则',self.service.states['s']['snapshot']['cards'][0]['rule_status'])
         api.assert_called_once()
 
     def test_interrupted_update_reloads_original_rule_without_paid_retry(self):
         card=self.service.states['s']['snapshot']['cards'][0]
         self.ai.store.put(task_identity(self.server,card),{'profile':PROFILE,'log_path':card['log_path'],'message':'正在更新专用规则','attempted':True})
-        self.ai=AIAssistant(None,self.path,self.service);self.service.ai=self.ai
-        with patch('autodl_watcher.training_ai_ui.analyze') as api:
+        self.ai=self.desktop_ai();self.service.ai=self.ai
+        with patch.object(self, 'analyze') as api:
             self.ai.tick();self.service.reparse('s');wait_training(self.service);api.assert_not_called()
         status=self.service.states['s']['snapshot']['cards'][0]['rule_status']
         self.assertIn('专用规则已启用',status)
@@ -250,7 +258,7 @@ class RuleAutomationTest(unittest.TestCase):
         self.ai.config["prompt"] = "提取新指标FID与所有验证数据集"
         other=TrainingServer('b','4090','other');self.service.register(other)
         state=self.service.states['b'];state['active']=True;state['snapshot']=state['tracker'].update(snapshot(LINE))
-        with patch('autodl_watcher.training_ai_ui.analyze',return_value={'profile':PROFILE}) as api:
+        with patch.object(self, 'analyze',return_value={'profile':PROFILE}) as api:
             self.ai.tick();self.wait();self.ai.tick();self.wait()
             self.assertEqual(api.call_count,2)
             self.assertEqual(api.call_args_list[0].args[0],api.call_args_list[1].args[0])
@@ -259,15 +267,15 @@ class RuleAutomationTest(unittest.TestCase):
 
     def test_bad_cache_pauses_auto_and_shows_reason_on_card(self):
         self.path.with_name('training_rules.yaml').write_text('{bad json')
-        self.ai=AIAssistant(None,self.path,self.service);self.service.ai=self.ai
-        with patch('autodl_watcher.training_ai_ui.analyze') as api:
+        self.ai=self.desktop_ai();self.service.ai=self.ai
+        with patch.object(self, 'analyze') as api:
             self.ai.tick();api.assert_not_called()
             self.service.reparse('s');wait_training(self.service)
         self.assertIn('规则缓存无法读取',self.service.states['s']['snapshot']['cards'][0]['rule_status'])
 
     def test_no_auto_without_opt_in_and_no_live_key_read(self):
         self.ai.config['auto_generate']=False
-        with patch('autodl_watcher.training_ai_ui.analyze') as api:
+        with patch.object(self, 'analyze') as api:
             self.ai.tick();api.assert_not_called()
 
 

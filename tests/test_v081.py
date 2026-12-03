@@ -1,7 +1,6 @@
 import io
 import json
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,12 +8,11 @@ from unittest.mock import patch
 
 from autodl_watcher import remote_probe
 from autodl_watcher.config import load_config
-from autodl_watcher.gui import ROOT, DATA_PREFIX, discovery_rows, discover
+from autodl_watcher.discovery import DATA_PREFIX, discovery_rows, discover
 from autodl_watcher.models import PlatformHost
 from autodl_watcher.training_config import TrainingServer
 from autodl_watcher.training_tracker import TrainingTracker
 from autodl_watcher.training_events import parse_progress
-from autodl_watcher.training_ui import gpu_table, task_memory
 from test_training import snapshot, LOG
 
 
@@ -39,25 +37,6 @@ class Version081Test(unittest.TestCase):
         rows = next(json.loads(line[len(DATA_PREFIX):]) for line in output.getvalue().splitlines() if line.startswith(DATA_PREFIX))
         self.assertEqual(rows[0][2], "未核验")
         self.assertIn('"status": "valid"', output.getvalue())
-
-    def test_process_table_does_not_confuse_card_memory_and_own_memory(self):
-        value = dict(received_at=time.time(), gpus=[dict(index=0, memory_used=16000, memory_total=32000, util=80, temperature=60)],
-                     gpu_processes=[dict(gpu_index=0, pid=10, user="本人", process="train.py", config="mine", memory_used=6000),
-                                    dict(gpu_index=0, pid=20, user="other", process="train.py", config="other-run", memory_used=10000)])
-        text = gpu_table(value, "server")
-        self.assertIn("VRAM整卡", text)
-        self.assertIn("15.62/31.25", text)
-        self.assertIn("本人", text)
-        self.assertIn("other-run", text)
-        self.assertIn("5.86", text)
-        self.assertIn("9.77", text)
-        container_text = gpu_table(dict(value, container=True), "203-1")
-        self.assertIn("容器0", container_text)
-        self.assertIn("容器编号不等于平台INDEX", container_text)
-        self.assertIn("5.86", task_memory(dict(alive=True, gpu_memory_mb=6000)))
-        self.assertIn("无法核验", task_memory(dict(alive=True, gpu_memory_mb=None)))
-        self.assertNotIn("15.62", task_memory(dict(alive=True, gpu_memory_mb=None)))
-        self.assertIn("已退出", task_memory(dict(alive=False, gpu_memory_mb=6000)))
 
     def test_container_pid_cannot_be_assigned_even_if_local_pid_has_same_number(self):
         apps = [dict(uuid="gpu", pid=123, memory_used=7000, process_name="python")]

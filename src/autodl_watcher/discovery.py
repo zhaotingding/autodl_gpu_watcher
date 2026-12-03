@@ -133,3 +133,9 @@ def discover(root=None, config=None):
             collector.close()  # 刷新成功与否都释放浏览器上下文，供后续任务使用。
         except Exception as exc:
             print(f"刷新浏览器清理失败：{exc}", flush=True)
+
+
+if __name__ == "__main__":
+    import argparse
+    argparse.ArgumentParser(description="刷新平台主机资源").parse_args()
+    discover()

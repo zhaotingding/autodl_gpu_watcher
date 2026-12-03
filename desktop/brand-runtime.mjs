@@ -30,11 +30,15 @@ if (process.platform === 'win32') {
   resources.outputResource(executable)
 
   // 同目录复用运行时文件，并保留与 EXE 同名的 Windows 崩溃报告库。
-  fs.copyFileSync(path.join(dist, 'electron_wer.dll'), path.join(dist, `${name}_wer.dll`))
   const pending = path.join(dist, `.${filename}.${process.pid}.tmp`)
   try {
+    fs.copyFileSync(path.join(dist, 'electron_wer.dll'), path.join(dist, `${name}_wer.dll`))
     fs.writeFileSync(pending, Buffer.from(executable.generate()))
     fs.renameSync(pending, path.join(dist, filename))
+    fs.writeFileSync(path.join(dist, 'autodl-electron-version'), fs.readFileSync(path.join(dist, 'version'), 'utf8').trim() + '\n')
+  } catch (error) {
+    if (['EPERM', 'EBUSY'].includes(error.code)) throw new Error('界面程序正在使用中，请先关闭项目窗口后再准备 Electron。', { cause: error })
+    throw error
   } finally {
     fs.rmSync(pending, { force: true })
   }

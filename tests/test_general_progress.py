@@ -2,7 +2,6 @@ import unittest
 from autodl_watcher.training_events import parse_progress
 from autodl_watcher.training_config import TrainingServer
 from autodl_watcher.training_tracker import TrainingTracker
-from autodl_watcher.training_ui import metrics_text
 from test_training import snapshot
 
 class GeneralProgressTest(unittest.TestCase):
@@ -33,7 +32,6 @@ class GeneralProgressTest(unittest.TestCase):
         p=parse_progress("{'loss': 0.2, 'learning_rate': 2e-06, 'epoch': 1.5}")
         self.assertEqual(p['epoch'],1.5)
         self.assertEqual(p['train']['metrics']['learning_rate'],2e-6)
-        self.assertIn('2e-06',metrics_text(p['train']))
 
     def test_key_value_training_and_validation_keep_different_metrics(self):
         p=parse_progress('Epoch 3/10 train Dice=0.81 IoU:0.73 lr=1e-5\nvalidation epoch=3 step=42 mAP@50=0.91 recall=0.87')

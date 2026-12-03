@@ -17,7 +17,6 @@ import requests
 
 from autodl_watcher.collectors.telemetry import TelemetryApiCollector, TelemetryUnavailable
 from autodl_watcher.config import TelemetryConfig, load_config
-from autodl_watcher.gui import ROOT
 from autodl_watcher.main import main
 from autodl_watcher.models import PlatformHost
 from autodl_watcher.session import SESSION_PREFIX

@@ -8,7 +8,6 @@ from unittest.mock import Mock, patch
 
 from autodl_watcher.collectors.platform import PlatformAuthenticationError, PlatformTransientError, PlatformBrowserCollector
 from autodl_watcher.config import load_config
-from autodl_watcher.gui import ROOT
 from autodl_watcher.main import main
 from autodl_watcher.models import GpuSample, OccupancyRecord, PlatformHost
 

@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass, replace
 from datetime import datetime
-from io import BytesIO
 from itertools import islice
 import json
 import os
@@ -18,12 +18,12 @@ import threading
 import time
 import uuid
 
-from PIL import Image, ImageOps
 
 from . import __version__, ai_credentials, telemetry_auth
 from .ai_service import AIService
 from .cli import normalize_host, positive_seconds
 from .config import load_config, validate_telemetry_endpoint
+from .icon_assets import load_icon, save_shortcut
 from .exe_icon import launcher_target
 from .gpu_resources import platform_overview, resource_rows, server_state
 from .launcher import check_environment, child_environment, installed_runtime, project_python, worker_command
@@ -36,6 +36,12 @@ from .training_ai import (DEFAULT_LOG_CHARS, DEFAULT_OUTPUT_TOKENS, DEFAULT_PROM
 from .training_config import DEFAULT_INTERNET_URL, TrainingServer, load_servers, save_servers
 from .training_service import TrainingService
 from .yaml_settings import read_settings, settings_source, write_settings
+
+
+CLOSE_BUDGET = 12.0
+MONITOR_GRACE = 6.0
+TERMINATE_GRACE = 2.0
+RPC_DRAIN_BUDGET = 3.0
 
 
 def _json_value(value):
@@ -441,26 +447,7 @@ class DesktopBackend:
         return asdict(self.network.poll())
 
     def _import_icon(self, path):
-        data = Path(path).read_bytes()
-        with Image.open(BytesIO(data)) as source:
-            if source.format == "ICO":
-                for index in range(len(source.ico.entry)):
-                    source.ico.frame(index).convert("RGBA")  # 校验作者的全部帧，保存仍使用原始ICO字节。
-                message = "ICO原样保留全部尺寸帧"
-            elif source.format == "PNG":
-                original = source.convert("RGBA")
-                sizes = (16, 20, 24, 32, 40, 48, 64, 128, 256)
-                frames = []
-                for size in sizes:
-                    image = ImageOps.contain(original, (size, size), Image.Resampling.LANCZOS)
-                    frame = Image.new("RGBA", (size, size))
-                    frame.alpha_composite(image, ((size - image.width) // 2, (size - image.height) // 2))
-                    frames.append(frame)
-                output = BytesIO()
-                frames[-1].save(output, format="ICO", sizes=[(size, size) for size in sizes], append_images=frames[:-1])
-                data, message = output.getvalue(), "PNG已按原图分别生成图标帧"
-            else:
-                raise ValueError("请选择ICO或PNG")
+        data, _, message = load_icon(path)
         destination = self.local / "icons" / (uuid.uuid4().hex + ".ico")
         destination.parent.mkdir(exist_ok=True)
         destination.write_bytes(data)
@@ -481,16 +468,8 @@ class DesktopBackend:
         target = Path(path)
         if target.suffix.lower() != ".lnk":
             raise ValueError("快捷方式须保存为.lnk")
-        env = os.environ.copy()
         arguments = ["--autodl-data-root", str(self.root)] if installed_runtime() else ["--env", environment, "--conda", str(conda)]
-        env.update(AUTODL_LINK=str(target), AUTODL_EXE=str(executable), AUTODL_ICON=self._icon_settings()["path"],
-                   AUTODL_ARGS=subprocess.list2cmdline(arguments))
-        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        script = "$ErrorActionPreference='Stop'; $w=New-Object -ComObject WScript.Shell; $s=$w.CreateShortcut($env:AUTODL_LINK); $s.TargetPath=$env:AUTODL_EXE; $s.Arguments=$env:AUTODL_ARGS; $s.WorkingDirectory=Split-Path -LiteralPath $env:AUTODL_EXE; $s.IconLocation=$env:AUTODL_ICON+',0'; $s.Save()"
-        result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script], env=env,
-            capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0, timeout=15)
-        if result.returncode:
-            raise OSError("快捷方式创建失败，请检查保存目录")
+        save_shortcut(target, executable, self._icon_settings()["path"], arguments=arguments)
         return {"path": str(target), "message": "快捷方式已写入"}
 
     def dispatch(self, method, params=None):
@@ -568,7 +547,8 @@ class DesktopBackend:
         if method == "network.snapshot":
             return self._network_snapshot()
         if method == "ai.settings":
-            return self._ai_settings(refresh=True)
+            with self._lock:
+                return self._ai_settings(refresh=True)
         if method == "ai.save":
             with self._lock:
                 values = params.get("settings", params.get("config", {}))
@@ -587,8 +567,9 @@ class DesktopBackend:
                 ai_credentials.save(params["base_url"], params["key"])
                 return self._ai_settings(refresh=True)
         if method == "ai.delete_key":
-            ai_credentials.delete(params.get("base_url", self.ai.config["base_url"]))
-            return self._ai_settings(refresh=True)
+            with self._lock:
+                ai_credentials.delete(params.get("base_url", self.ai.config["base_url"]))
+                return self._ai_settings(refresh=True)
         if method == "ai.generate":
             if params.get("confirmed") is not True:
                 raise ValueError("请先确认发送所选训练日志及可能产生的费用")
@@ -612,28 +593,43 @@ class DesktopBackend:
             with self._lock:
                 return self._import_icon(params["path"])
         if method == "icon.reset":
-            write_settings(self.local / "icon.yaml", {"file": None})
-            self.icon_changed = True
-            return self._icon_settings()
+            with self._lock:
+                write_settings(self.local / "icon.yaml", {"file": None})
+                self.icon_changed = True
+                return self._icon_settings()
         if method == "icon.shortcut":
             return self._save_shortcut(params["path"])
         if method == "shutdown":
             return self.close()
         raise ValueError("未知桌面操作：" + str(method))
 
+    @contextmanager
+    def _close_guard(self, deadline):
+        if not self._lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise TimeoutError("后台仍在保存设置或处理请求，关闭等待已到时限")
+        try:
+            yield
+        finally:
+            self._lock.release()
+
     def close(self):
-        with self._lock:
+        started = time.monotonic()
+        deadline = started + CLOSE_BUDGET
+        with self._close_guard(deadline):
             if self.closed:
                 return {"closed": True}
             if self.process is not None and self.job == "login":
                 raise ValueError("请先完成登录并关闭专用窗口，再退出应用")
-            self.closing = True
-            if self.process is not None:
-                self.stop_file.touch()
-            self.ai.begin_shutdown()
-            self.training.stop_all()
+            if not self.closing:
+                self.closing = True
+                if self.job == "monitor":
+                    self.stop_file.touch()
+                self.ai.begin_shutdown()
+                self.training.stop_all()
+        terminate_at = started if self.job == "discover" else started + MONITOR_GRACE
+        terminated = killed = False
         while True:
-            with self._lock:
+            with self._close_guard(deadline):
                 for _ in range(200):
                     try:
                         kind, value = self.events.get_nowait()
@@ -641,10 +637,25 @@ class DesktopBackend:
                         break
                     if kind == "training":
                         self.training.receive(value)
-                finished = self.process is None and not self.training.busy() and self.ai.shutdown_complete()
+                now = time.monotonic()
+                process = self.process
+                if process is not None and process.poll() is None:
+                    if not terminated and now >= terminate_at:
+                        process.terminate()  # 仅回收本实例创建的平台 worker。
+                        terminated = True
+                    elif terminated and not killed and now >= terminate_at + TERMINATE_GRACE:
+                        process.kill()
+                        killed = True
+                ai_ready = self.ai.shutdown_complete()
+                finished = self.process is None and not self.training.busy() and ai_ready
                 if finished:
                     self.closed = True
                     break
+                if now >= deadline:
+                    pending = [name for name, active in (("平台任务", self.process is not None),
+                               ("SSH 采集", self.training.busy()), ("AI 用量保存", not ai_ready)) if active]
+                    self.status = "关闭等待已到时限，仍在收尾：" + "、".join(pending)
+                    raise TimeoutError(self.status)
             time.sleep(.05)
         self._stop.set()
         if self.scheduler and self.scheduler is not threading.current_thread():
@@ -690,10 +701,13 @@ def main():
         try:
             result = backend.dispatch(request["method"], request.get("params"))
             send({"id": request["id"], "result": result})
+        except TimeoutError as exc:
+            send({"id": request.get("id"), "error": excerpt(str(exc)), "code": "TIMEOUT"})
         except Exception as exc:
             send({"id": request.get("id"), "error": excerpt(str(exc))})
 
     pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="desktop-rpc")
+    active = set()
     send({"event": "ready", "data": {"version": __version__, "python": project_python()}})
     try:
         for line in sys.stdin:
@@ -705,15 +719,24 @@ def main():
                 send({"id": None, "error": str(exc)})
                 continue
             if request["method"] == "shutdown":
+                # 让先受理的设置写入和账本操作先完成，超时由窗口决定是否继续等。
+                if active and wait(active, timeout=RPC_DRAIN_BUDGET).not_done:
+                    send({"id": request["id"], "code": "TIMEOUT", "error": "仍有已受理的后台请求尚未完成"})
+                    continue
                 reply(request)
                 if backend.closed:
                     break
             else:
-                pool.submit(reply, request)
+                active = {future for future in active if not future.done()}
+                active.add(pool.submit(reply, request))
     finally:
-        if not backend.closed and backend.job != "login":
-            backend.close()
-        pool.shutdown(wait=False, cancel_futures=True)
+        try:
+            if not backend.closed:
+                wait(active, timeout=RPC_DRAIN_BUDGET)
+                if backend.job != "login":
+                    backend.close()
+        finally:
+            pool.shutdown(wait=False)  # 已受理的持久化任务继续收尾。
 
 
 if __name__ == "__main__":

@@ -1,15 +1,13 @@
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import queue
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from autodl_watcher.training_ai import analyze, settings, AnalysisError, DEFAULT_PROMPT, save_settings, load_settings
 from autodl_watcher.training_ai_usage import LUNA_PRICES, UsageStore, estimate, tokens, call_text
-from autodl_watcher.training_ai_ui import AIAssistant, profile_text
-from autodl_watcher.training_service import TrainingService
+from autodl_watcher.ai_service import AIService
 from test_training_ai import SOURCE, RESULT, CONFIG, sse
 
 PRICING = {**LUNA_PRICES, 'model':CONFIG['model'], 'base_url':CONFIG['base_url']}
@@ -69,7 +67,7 @@ class UsageTest(unittest.TestCase):
     def test_invalid_rule_is_written_once_without_log_or_key(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'ai.yaml';path.write_text(json.dumps(CONFIG_PRICE))
-            ai=AIAssistant(None,path,TrainingService(queue.Queue()))
+            ai=AIService(path)
             with patch('autodl_watcher.training_ai.ai_credentials.read',return_value='test-only-key'), patch('autodl_watcher.training_ai.requests.Session') as factory:
                 response=factory.return_value.__enter__.return_value.post.return_value.__enter__.return_value
                 response.status_code=200;response.iter_lines.return_value=[event(result={'name':'bad','rules':[]})]
@@ -153,11 +151,5 @@ class UsageTest(unittest.TestCase):
             self.assertIn('今日（UTC+8）：30次请求', summary)
             self.assertEqual(len(usage.records()), 61)  # 只限制展示数量，原账本不删历史。
             self.assertEqual(summary.count('实际模型'), 50)
-
-    def test_profile_text_does_not_claim_application_without_current_card(self):
-        text=profile_text({'profile':RESULT},'主卡片：默认监控 · 当前片段未匹配规则')
-        self.assertIn('当前片段未匹配规则',text)
-        self.assertNotIn('已用于主卡片',text)
-
 
 if __name__ == '__main__': unittest.main()

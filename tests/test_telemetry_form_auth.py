@@ -1,21 +1,16 @@
 """密码表单认证的离线回归：只用临时偏好和模拟 HTTP，不访问真实站点。"""
-import gc
 import json
 from pathlib import Path
 import tempfile
-import tkinter as tk
-from tkinter import ttk
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
-import weakref
 
 import requests
 
 from autodl_watcher import ai_credentials, telemetry_auth
 from autodl_watcher.collectors.telemetry import TelemetryApiCollector, TelemetryUnavailable
-from autodl_watcher.settings_ui import GlobalSettings
 from autodl_watcher.yaml_settings import read_settings, write_settings
 
 
@@ -201,50 +196,3 @@ class TelemetryFormAuthTest(unittest.TestCase):
             self.collector.collect()
         self.assertEqual(self.session.post.call_count, 2)
         self.assertEqual(self.session.post.call_args.kwargs["data"]["password"], "new-password")
-
-    def test_typing_password_in_ui_enables_auth_and_explicit_uncheck_is_retained(self):
-        self.save(enabled=False)
-        root = tk.Tk()
-        root.withdraw()
-        try:
-            parent = ttk.Frame(root)
-            host = SimpleNamespace(app=SimpleNamespace(config=SimpleNamespace(
-                telemetry=SimpleNamespace(endpoint=ENDPOINT)), local=self.root / ".ui"),
-                save_telemetry_settings=lambda: None, delete_telemetry_password=lambda: None)
-            GlobalSettings.build_telemetry_settings(host, parent)
-            self.assertFalse(host.telemetry_password_auth.get())
-            host.telemetry_password.set("new-user-password")
-            self.assertTrue(host.telemetry_password_auth.get())
-            host.telemetry_password_auth.set(False)
-            self.assertFalse(host.telemetry_password_auth.get())
-            host.telemetry_password.set("")
-            self.assertFalse(host.telemetry_password_auth.get())
-        finally:
-            root.destroy()
-
-    def test_destroyed_settings_release_password_variables_without_cyclic_gc(self):
-        was_enabled = gc.isenabled()
-        gc.disable()  # 旧trace若捕获host，循环不能靠偶然GC消失后蒙混通过。
-        root = None
-        destroyed = False
-        try:
-            root = tk.Tk()
-            root.withdraw()
-            parent = ttk.Frame(root)
-            host = SimpleNamespace(app=SimpleNamespace(config=SimpleNamespace(
-                telemetry=SimpleNamespace(endpoint=ENDPOINT)), local=self.root / ".ui"),
-                save_telemetry_settings=lambda: None, delete_telemetry_password=lambda: None)
-            GlobalSettings.build_telemetry_settings(host, parent)
-            password_ref = weakref.ref(host.telemetry_password)
-            enabled_ref = weakref.ref(host.telemetry_password_auth)
-            root.destroy()
-            destroyed = True
-            del host  # 不保留Tk变量强引用；窗口销毁后应立即由主线程释放。
-            self.assertIsNone(password_ref())
-            self.assertIsNone(enabled_ref())
-        finally:
-            if root is not None and not destroyed:
-                root.destroy()
-            gc.collect()  # 即使旧实现断言失败，也在当前主线程清理Tk循环。
-            if was_enabled:
-                gc.enable()

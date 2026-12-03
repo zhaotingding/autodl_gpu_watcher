@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from autodl_watcher import launcher
-from autodl_watcher.gui import worker_command
+from autodl_watcher.launcher import worker_command
 
 
 class PackageLayoutTest(unittest.TestCase):
@@ -42,6 +42,22 @@ class PackageLayoutTest(unittest.TestCase):
                 self.assertIn("startup-test", (Path(directory) / ".ui/startup.log").read_text(encoding="utf-8"))
                 self.assertEqual((sys.stdout, sys.stderr), original_streams)
                 self.assertEqual(os.environ["AUTODL_APP_ROOT"], directory)
+
+    def test_matching_preflight_skips_duplicate_imports_and_rotates_only_the_startup_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory) / ".ui"
+            local.mkdir()
+            log = local / "startup.log"
+            log.write_bytes(b"x" * (2 * 1024 * 1024))
+            with patch.dict(os.environ, AUTODL_PREFLIGHT_PYTHON=sys.executable, CONDA_PREFIX=sys.prefix,
+                            AUTODL_CONDA_ENV="fixture", CONDA_DEFAULT_ENV="fixture"), \
+                 patch.object(sys, "argv", ["gui_entry.py"]), patch.object(launcher, "check_environment") as check, \
+                 patch("autodl_watcher.electron_launcher.launch") as launch:
+                launcher.gui_main(root=Path(directory))
+            check.assert_not_called()
+            launch.assert_called_once_with([])
+            self.assertEqual(log.stat().st_size, 0)
+            self.assertEqual(log.with_suffix(".log.1").stat().st_size, 2 * 1024 * 1024)
 
     @unittest.skipUnless(os.name == "nt", "无控制台环境错误由Windows弹窗报告")
     def test_invalid_environment_prevents_gui_and_configuration_creation(self):

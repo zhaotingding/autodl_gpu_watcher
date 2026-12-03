@@ -10,7 +10,6 @@ from unittest.mock import patch, call
 
 from autodl_watcher.collectors import PlatformAuthenticationError, PlatformTransientError
 from autodl_watcher.collectors.platform import InstanceIdentityError
-from autodl_watcher.gui import ROOT
 from autodl_watcher.config import load_config
 from autodl_watcher.main import main
 from autodl_watcher.monitor_state import _fresh_gpu_indices

@@ -9,7 +9,6 @@ from autodl_watcher.remote_probe import training_roots
 from autodl_watcher.training_config import TrainingServer, load_servers
 from autodl_watcher.training_tracker import TrainingTracker
 from autodl_watcher.training_events import parse_progress
-from autodl_watcher.training_ui import metrics_text, task_memory
 from test_training import snapshot
 
 
@@ -49,7 +48,6 @@ class TrainingCompatibilityTest(unittest.TestCase):
         self.assertEqual((result['phase'],result['epoch'],result['raw_epoch'],result['step']),('train',1,0,100))
         self.assertIsNone(result['total_epochs'])
         self.assertEqual(result['train']['metrics'],{'loss/paired':1.0937,'loss/rolled':1.0868})
-        self.assertIn('Loss/paired 1.0937',metrics_text(result['train']))
         self.assertEqual(result['peak_memory_bytes'],16532455424)
         self.assertEqual(result['progress_at'],datetime.fromisoformat('2026-10-03T17:27:25.652329+08:00').timestamp())
 
@@ -64,7 +62,6 @@ class TrainingCompatibilityTest(unittest.TestCase):
         self.assertEqual(result['tests']['paired/CDF']['step'],3596)
         self.assertEqual(result['tests']['paired/CDF']['epoch'],2)
         self.assertEqual(result['train']['step'],100)
-        self.assertIn('CE 0.4000',metrics_text(result['tests']['paired/CDF']))
 
     def test_completion_error_and_epoch_end_are_distinct(self):
         for suffix,completed,phase in [('EPOCH_END 0 steps_per_arm 1798',False,'between'),
@@ -92,10 +89,8 @@ class TrainingCompatibilityTest(unittest.TestCase):
 
     def test_peak_memory_is_separate_from_current_gpu_memory(self):
         progress=parse_progress(TRAIN,expected_pid=10)
-        value=task_memory(dict(alive=True,gpu_memory_mb=None,progress=progress))
-        self.assertIn('峰值',value);self.assertIn('15.40 GiB',value);self.assertIn('日志',value)
-        self.assertEqual(task_memory(dict(alive=True,gpu_memory_mb=4096,progress=progress)),'显存 4.00 GiB')
-        self.assertIn('已退出',task_memory(dict(alive=False,gpu_memory_mb=None,progress=progress)))
+        self.assertEqual(progress['peak_memory_bytes'], 16532455424)
+        self.assertNotIn("gpu_memory_mb", progress)
 
     def test_runner_is_selected_instead_of_unrecognized_batch_trace(self):
         value=snapshot(TRAIN,now=NOW)

@@ -1,5 +1,6 @@
 const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, net, protocol, session, shell } = require('electron')
 const { spawn } = require('node:child_process')
+const { startupDiagnostic, handleClose, waitForBackend } = require('./backend-lifecycle.cjs')
 const { createInterface } = require('node:readline')
 const { pathToFileURL } = require('node:url')
 const path = require('node:path')
@@ -149,8 +150,11 @@ function startBackend() {
   })
   child = processChild
   backendFailure = ''
-  // 请求正文、口令及完整后台诊断不写入Electron控制台或页面日志。
-  child.stderr.on('data', () => {})
+  let ready = false
+  let stderrTail = Buffer.alloc(0)
+  child.stderr.on('data', chunk => {
+    if (!ready) stderrTail = Buffer.concat([stderrTail, chunk.subarray(-2048)]).subarray(-2048)
+  })
   child.stdin.on('error', () => {})
   child.on('error', error => {
     failPending(error)
@@ -158,7 +162,8 @@ function startBackend() {
   })
   child.on('close', code => {
     if (child !== processChild) return  // 更新恢复时，旧进程退出不能覆盖新后台状态。
-    const message = backendFailure || 'Python桌面后台已退出（退出码 ' + code + '）。'
+    const detail = ready ? '' : startupDiagnostic(stderrTail)
+    const message = backendFailure || 'Python桌面后台已退出（退出码 ' + code + '）。' + detail
     failPending(new Error(message))
     emit('backend.exit', { code, message })
   })
@@ -166,6 +171,8 @@ function startBackend() {
     let response
     try {
       response = JSON.parse(line)
+      if (!response || typeof response !== 'object' ||
+          (typeof response.event !== 'string' && !Number.isSafeInteger(response.id))) throw new Error('invalid envelope')
     } catch {
       // stdout是约定的JSONL通道，普通后台输出应由Python变成日志事件。
       failPending(new Error('Python后台返回了无效的桌面协议消息。'))
@@ -173,6 +180,10 @@ function startBackend() {
       return
     }
     if (response.event) {
+      if (response.event === 'ready') {
+        ready = true
+        stderrTail = Buffer.alloc(0)
+      }
       if (response.event === 'backend.error' && typeof response.data?.message === 'string') {
         backendFailure = response.data.message
         failPending(new Error(backendFailure))  // Python仅传递已脱敏的启动错误，保留可操作原因。
@@ -183,7 +194,7 @@ function startBackend() {
     const request = pending.get(response.id)
     if (!request) return
     pending.delete(response.id)
-    if (response.error) request.reject(new Error(String(response.error)))
+    if (response.error) request.reject(Object.assign(new Error(String(response.error)), { code: response.code }))
     else request.resolve(response.result)
   })
 }
@@ -209,12 +220,21 @@ async function requestClose() {
   emit('closing', { message: '正在停止采集并等待后台保存结果…' })
   try {
     const proc = child
-    const exited = new Promise(resolve => proc.once('close', resolve))
-    await backend('shutdown')
+    const clean = await waitForBackend(proc, () => backend('shutdown'), async error => {
+      const choice = await dialog.showMessageBox(window, { type: 'warning', title: '后台仍在收尾',
+        message: error.message, detail: '强制关闭可能中断设置或 AI 用量保存。本次更新需要正常退出后才能安装。',
+        buttons: ['继续等待', '强制关闭'], defaultId: 0, cancelId: 0 })
+      return choice.response === 1
+    })
+    if (!clean) {
+      if (forUpdate) updates.cancelRestart('本次更新已取消。')
+      shutdown = true
+      window.destroy()
+      app.quit()
+      return false
+    }
     shutdown = true
-    child.stdin.end()
     if (forUpdate) {
-      if (await exited !== 0) throw new Error('Python后台未正常退出，暂时不能安装更新。')
       updates.installAfterClose()
       return true
     }
@@ -225,6 +245,8 @@ async function requestClose() {
     if (forUpdate) {
       shutdown = closing = false
       updates.cancelRestart('安装包已下载，请完成当前操作后重试。')
+      if (!window || window.isDestroyed()) return false
+      quitting = false  // 已取消受拦截的退出，用户将继续使用当前窗口。
       if (child.exitCode !== null) await restoreBackend()
       emit('close.cancelled', { message: error.message })
       await dialog.showMessageBox(window, { type: 'warning', title: '暂不能安装更新', message: error.message })
@@ -237,6 +259,7 @@ async function requestClose() {
       return
     }
     closing = false
+    quitting = false  // 关窗被拒绝，应用仍在运行，后续更新失败时可以恢复后台。
     emit('close.cancelled', { message: error.message })
     await dialog.showMessageBox(window, { type: 'warning', title: '关闭尚未完成', message: error.message })
     return false
@@ -418,15 +441,12 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('watcher:chooseFile', chooseFile)
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     window.webContents.on('will-navigate', event => event.preventDefault())
-    window.on('close', event => {
-      if (shutdown || child.exitCode !== null || !child.stdin.writable) return
-      event.preventDefault()
-      void requestClose()
-    })
+    window.on('close', event => handleClose(event, child, closing, shutdown, requestClose))
     await window.loadURL(entry)
     if (!window.isDestroyed() && !window.isMinimized() && !window.isVisible()) window.show()
   }).catch(error => {
     child?.stdin.end()
+    if (child && child.exitCode === null) child.kill()
     dialog.showErrorBox('Auto算力与训练调度启动失败', error.message)
     app.exit(1)
   })

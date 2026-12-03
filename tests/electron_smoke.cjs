@@ -256,6 +256,21 @@ async function run() {
     await wait(() => evaluate(`!!document.querySelector('[data-page="server:${server.id}"]')`), '固定的服务器未出现在导航。')
     await evaluate(`document.querySelector('[data-page="server:${server.id}"]').click()`)
     await wait(() => evaluate("!!document.querySelector('[data-action=training-start]')"), '独立训练页面未打开。')
+    // 退役旧窗口后，直接核对当前渲染器的时间、显存来源与原始 epoch 标注。
+    const cardViews = await evaluate(`(() => {
+      const sample = {alive:true, started_at:100, last_alive_at:176561,
+        progress:{epoch:1,raw_epoch:0,peak_memory_bytes:16532455424}}
+      return [taskCard(sample,{id:'fixture'}),taskCard({...sample,gpu_memory_mb:4096},{id:'fixture'}),
+        taskCard({...sample,alive:false,gpu_memory_mb:4096},{id:'fixture'}),
+        elapsed(100,undefined),metrics({metrics:{learning_rate:2e-6}})]
+    })()`)
+    assert.match(cardViews[0], /日志显存峰值 15.4 GiB/)
+    assert.match(cardViews[0], /2天 01:01:01/)
+    assert.match(cardViews[0], /Epoch 1（日志 0）/)
+    assert.match(cardViews[1], /显存 4 GiB/)
+    assert.match(cardViews[2], /显存 —（已退出）/)
+    assert.equal(cardViews[3], '—')
+    assert.match(cardViews[4], /0.000002/)
     assert.match(await evaluate("document.querySelector('[data-health=nas]').textContent"), /待检查/)
     assert.equal(await evaluate("document.querySelector('[data-health=internet] .health-target').textContent"), 'https://pypi.org/')
     assert.equal(await evaluate("document.querySelector('[data-action=training-health-report]').disabled"), true)

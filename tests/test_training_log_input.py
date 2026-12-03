@@ -4,7 +4,6 @@ from pathlib import Path
 import queue
 import sys
 import tempfile
-import tkinter as tk
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -126,11 +125,10 @@ class FullLogConnectionTest(unittest.TestCase):
         self.assertEqual(service.network_targets()[123], {
             'purpose': '训练 SSH · old-server', 'target': 'ssh://old-alias', 'kind': 'SSH'})
 
-    def test_prepared_log_job_keeps_card_copy_but_not_service_or_tk(self):
-        root = tk.Tk()
-        root.withdraw()
+    def test_prepared_log_job_keeps_card_copy_but_not_service_or_owner(self):
+        root = Mock()
         service = TrainingService(queue.Queue())
-        service.ai = SimpleNamespace(root=root)  # 模拟界面适配器的间接Tk引用，不发起AI或SSH。
+        service.ai = SimpleNamespace(root=root)  # 模拟界面对服务的间接引用，不发起AI或SSH。
         connection = SimpleNamespace(read_log=Mock(return_value={'content': 'full'}))
         card = {'key': 'task', 'alive': True, 'pid': 42, 'log_path': '/project/train.log',
                 'log_identity': '1:2', 'log_sources': [{'path': '/project/train.log', 'identity': '1:2'}]}
@@ -139,9 +137,8 @@ class FullLogConnectionTest(unittest.TestCase):
         job = service.prepare_log_read('s', card)
         card['log_path'] = '/project/later.log'  # 准备后输入变化不能改写已验证作业的来源。
         service_ref, root_ref = weakref.ref(service), weakref.ref(root)
-        root.destroy()
         del root, service
-        gc.collect()  # 仅在主线程确认作业没有把已关闭Tk或服务带到后台。
+        gc.collect()  # 仅在主线程确认作业没有把界面或服务带到后台。
         self.assertIsNone(service_ref())
         self.assertIsNone(root_ref())
         self.assertEqual(job()['content'], 'full')

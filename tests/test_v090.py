@@ -9,7 +9,6 @@ import unittest
 
 from autodl_watcher.training_config import TrainingServer
 from autodl_watcher.training_tracker import TrainingTracker
-from autodl_watcher.training_ui import process_time
 from test_training import snapshot
 
 
@@ -19,31 +18,14 @@ class ProcessTimeTest(unittest.TestCase):
         value = snapshot(now=10000)
         value["tasks"][0]["started_at"] = 9000
         first = tracker.update(value)["cards"][0]
-        self.assertIn("00:16:40", process_time(first))
+        self.assertEqual(first["last_alive_at"] - first["started_at"], 1000)
         value["observed_at"] = 10060
         second = tracker.update(value)["cards"][0]
-        self.assertIn("00:17:40", process_time(second))
+        self.assertEqual(second["last_alive_at"] - second["started_at"], 1060)
         value["tasks"][0]["alive"] = False
         value["observed_at"] = 11000
         exited = tracker.update(value)["cards"][0]
-        self.assertEqual(process_time(exited), process_time(second))
-
-    def test_gpu_console_includes_visible_process_start_and_sample_duration(self):
-        from autodl_watcher.training_ui import gpu_table
-        value = dict(received_at=9030, observed_at=9030, gpus=[dict(index=0, memory_used=6000, memory_total=12000, util=80, temperature=60)],
-                     gpu_processes=[dict(gpu_index=0, pid=10, user="other-user", process="custom.py", started_at=9001)])
-        text = gpu_table(value, "4090")
-        self.assertIn("custom.py", text)
-        self.assertIn("开始时间", text)
-        self.assertIn("00:00:29", text)
-        value["gpu_processes"][0].pop("started_at")
-        self.assertIn("持续时间 —", gpu_table(value, "203-1"))
-
-    def test_day_duration_and_unknown_start_are_explicit(self):
-        self.assertIn("2天 01:01:01", process_time({"started_at": 100, "last_alive_at": 176561}))
-        self.assertIn("持续时间 —", process_time({}))
-        self.assertIn("持续时间未确认", process_time({"started_at": 100}))
-
+        self.assertEqual(exited["last_alive_at"], second["last_alive_at"])
 
 class SourceIconWorkerTest(unittest.TestCase):
     def test_explicit_target_is_separate_from_the_data_root(self):

@@ -45,7 +45,7 @@ class DesktopBackendTest(unittest.TestCase):
         self.assertEqual(state["app"]["python"], sys.executable)
         json.dumps(state, default=_json_value)
         probe = subprocess.run([sys.executable, "-s", "-c",
-            "import sys; import autodl_watcher.desktop_backend; assert 'tkinter' not in sys.modules"],
+            "import sys; from autodl_watcher import desktop_backend, discovery, icon_assets; assert 'tkinter' not in sys.modules"],
             env=child_environment(self.root), capture_output=True, text=True, encoding="utf-8", timeout=15)
         self.assertEqual(probe.returncode, 0, probe.stderr)  # 独立进程核对导入边界，不受Tk旧测试顺序影响。
 
@@ -309,6 +309,92 @@ class DesktopBackendTest(unittest.TestCase):
         self.assertGreater(result["characters"], 20000)
         self.assertNotIn("private-value", result["text"])
         self.assertEqual(result["path"], card["log_path"])
+
+    def test_shortcut_uses_the_selected_launcher_environment_and_conda_manager(self):
+        manager = self.root / "Conda install" / "conda.exe"
+        manager.parent.mkdir()
+        manager.touch()
+        executable = self.root / "AutoDLWatcher.exe"
+        executable.touch()
+        target = self.root / "桌面入口.lnk"
+        with patch.dict(os.environ, AUTODL_LAUNCHER_EXE=str(executable), AUTODL_CONDA_ENV="auto-gpu",
+                        AUTODL_CONDA_EXE=str(manager)), patch("autodl_watcher.desktop_backend.save_shortcut") as save:
+            self.backend.dispatch("icon.shortcut", {"path": str(target)})
+            self.assertEqual(save.call_args.args[:2], (target, executable))
+            self.assertEqual(save.call_args.kwargs["arguments"], ["--env", "auto-gpu", "--conda", str(manager)])
+            with patch.dict(os.environ, AUTODL_CONDA_ENV="base"), self.assertRaises(ValueError):
+                self.backend.dispatch("icon.shortcut", {"path": str(target)})
+            save.assert_called_once()
+
+    def test_shutdown_settles_an_inflight_rule_without_ui_polling(self):
+        import threading
+        from test_training_ai import RESULT, SOURCE
+        from test_training_ai_usage import CONFIG_PRICE
+        from autodl_watcher.training_ai import interrupted_call, settings
+        started, release = threading.Event(), threading.Event()
+        def analyze(config, source, pid, control=None):
+            started.set()
+            release.wait(3)
+            return {"profile": RESULT, "call": interrupted_call(settings(CONFIG_PRICE), time.time())}
+        ai = self.backend.ai
+        ai.analyzer = analyze
+        server = TrainingServer("fixture", "Fixture", "unused")
+        ai.generate(server, {"key": "boot:10:20", "pid": 10, "log_path": "/fixture/train.log"}, SOURCE, CONFIG_PRICE)
+        self.assertTrue(started.wait(1))
+        closer = threading.Thread(target=self.backend.close)
+        closer.start()
+        try:
+            self.assertTrue(closer.is_alive())
+        finally:
+            release.set()
+            closer.join(5)
+        self.assertFalse(closer.is_alive())
+        self.assertTrue(self.backend.closed)
+        self.assertEqual(len(ai.usage.records()), 1)
+
+    def test_discovery_is_cancelled_without_waiting_for_a_remote_response(self):
+        self.backend._launch("discover", [sys.executable, "-B", "-c", "import time;time.sleep(90)"])
+        worker = self.backend.process
+        with patch("autodl_watcher.desktop_backend.CLOSE_BUDGET", 3):
+            self.assertTrue(self.backend.close()["closed"])
+        self.assertIsNotNone(worker.poll())
+
+    def test_stuck_owned_monitor_escalates_and_timeout_is_not_reported_as_saved(self):
+        worker = Mock()
+        worker.poll.return_value = None
+        self.backend.process, self.backend.job = worker, "monitor"
+        with patch("autodl_watcher.desktop_backend.CLOSE_BUDGET", .24), \
+             patch("autodl_watcher.desktop_backend.MONITOR_GRACE", .02), \
+             patch("autodl_watcher.desktop_backend.TERMINATE_GRACE", .03):
+            with self.assertRaisesRegex(TimeoutError, "平台任务"):
+                self.backend.close()
+        worker.terminate.assert_called_once()
+        worker.kill.assert_called_once()
+        self.assertFalse(self.backend.closed)
+        self.assertTrue(self.backend.stop_file.exists())
+
+    def test_startup_yaml_error_reports_location_but_omits_original_line(self):
+        bad = self.root / "config.local.yaml"
+        bad.write_text("telemetry: [https://fixture.invalid/?token=FIXTURE_PRIVATE_MARKER", encoding="utf-8")
+        result = subprocess.run([sys.executable, "-s", "-u", "-m", "autodl_watcher.desktop_backend"],
+            cwd=self.root, env=child_environment(self.root), input="", capture_output=True, encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("FIXTURE_PRIVATE_MARKER", result.stdout + result.stderr)
+        self.assertRegex(json.loads(result.stdout)["data"]["message"], r"config\.local\.yaml.*第 \d+ 行")
+
+    def test_jsonl_bridge_recovers_from_malformed_input_and_settles_prior_write(self):
+        requests = ['{bad', json.dumps({"id": 1, "method": "preferences.save", "params": {"user": "saved-at-close"}}),
+                    json.dumps({"id": 2, "method": "shutdown"})]
+        result = subprocess.run([sys.executable, "-s", "-u", "-m", "autodl_watcher.desktop_backend"],
+            cwd=self.root, env=child_environment(self.root), input="\n".join(requests) + "\n",
+            capture_output=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        replies = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(replies[0]["event"], "ready")
+        self.assertTrue(any(reply.get("id") is None and reply.get("error") for reply in replies))
+        self.assertEqual([reply["id"] for reply in replies if reply.get("result")], [1, 2])
+        self.assertTrue(replies[-1]["result"]["closed"])
+        self.assertEqual(read_settings(self.root / ".ui/preferences.yaml")["user"], "saved-at-close")
 
     def test_shutdown_waits_for_own_training_and_restores_observer(self):
         self.backend.save_server({"id": "demo", "name": "测试", "ssh_alias": "example"})

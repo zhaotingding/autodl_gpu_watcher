@@ -14,7 +14,7 @@
 - config.local.yaml存在时整份采用，不与config.yaml逐字段合并；仓库config.yaml和包内defaults.yaml是无个人端点/实例的安全示例。只初始化缺失文件，不能用旧EXE把安全示例误当作维护者原配置。
 - 默认仅监控，旧偏好缺电源字段也按关闭；用户名、间隔和电源选项正常模式重开恢复，debug模式强制关闭。仅监控传--monitor-only，不用--dry-run冒充关闭电源规划。监控中保存对下次开始生效，打开程序只读核验会话，监控需手动开始。
 
-证据：v0.9.0.2电源偏好与仅监控模拟/隔离Tk，`v0902/full-tests.txt`、`ui-report.json`和restart-settings.png；2026-10-13YAML实际关闭后迁移及重开，外部归档`2026-10-13-yaml-settings/`保留verification.yaml、migration.yaml及图证；2026-10-14/15安装和GUI验收见仓库[重构验收记录](../../../../docs/重构验收记录.md)。业务回归入口为test_yaml_settings.py、test_gui_window.py、test_portable_startup.py。
+证据：v0.9.0.2电源偏好与仅监控模拟/隔离Tk，`v0902/full-tests.txt`、`ui-report.json`和restart-settings.png；2026-10-13YAML实际关闭后迁移及重开，外部归档`2026-10-13-yaml-settings/`保留verification.yaml、migration.yaml及图证；2026-10-14/15安装和GUI验收见仓库[重构验收记录](../../../../docs/重构验收记录.md)。当前业务回归入口为 `test_yaml_settings.py`、`test_desktop_backend.py`、`test_portable_startup.py`。
 
 2026-10-20 源码核对补充（非新安装实测）：GUI 的 `.ui/preferences.yaml` 覆盖用户/间隔/入口和电源偏好，保存不改写基础 YAML；直接 CLI 不读取该偏好，应显式使用 `--monitor-only`。恢复旧 `.ui/ai.yaml` 可能恢复自动规则生成；开始训练监控、发现新任务时可能计费，debug 不关闭此项。新配置默认关闭不能用于推断旧配置。
 

@@ -11,7 +11,7 @@ from unittest.mock import patch
 from autodl_watcher.remote_probe import training_roots
 from autodl_watcher.training_config import DEFAULT_SCRIPTS, TrainingServer
 from autodl_watcher.training_ai import analyze, decode_result
-from autodl_watcher.training_ai_ui import AIAssistant
+from autodl_watcher.desktop_backend import DesktopAI
 from autodl_watcher.training_service import TrainingService
 from test_training import snapshot
 from test_training_ai import CONFIG
@@ -64,16 +64,16 @@ class TrainingLauncherTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'ai.yaml';path.write_text(json.dumps(CONFIG),encoding='utf-8')
             service=TrainingService(queue.Queue());server=TrainingServer('ssh-4090','4090','host')
-            service.register(server);ai=AIAssistant(None,path,service);service.ai=ai
+            service.register(server);ai=DesktopAI(path, service);service.ai=ai
             value=snapshot(line);value['tasks'][0].update(pid=2,key='boot:2:100',name='train_custom.py')
             state=service.states[server.id];state['snapshot']=state['tracker'].update(value)
             card=state['snapshot']['cards'][0]
-            with patch('autodl_watcher.training_ai_ui.analyze',return_value={'profile':profile}) as api:
-                ai.generate(server.id,card,card['details'])
+            with patch.object(ai, 'analyzer',return_value={'profile':profile}) as api:
+                ai.generate(server,card,card['details'])
                 deadline=time.monotonic()+3
                 while ai.busy and time.monotonic()<deadline:
-                    ai.poll();time.sleep(.01)
-                self.assertFalse(ai.busy);ai.poll();wait_training(service)
+                    ai.tick();time.sleep(.01)
+                self.assertFalse(ai.busy);ai.tick();wait_training(service)
                 self.assertIn('专用规则已启用',state['snapshot']['cards'][0]['rule_status'])
                 self.assertEqual(api.call_args.args[2],2)
                 next_value=copy.deepcopy(value)

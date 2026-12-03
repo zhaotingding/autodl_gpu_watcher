@@ -6,7 +6,7 @@
 
 - `desktop/main.cjs`把主进程PID通过`AUTODL_DESKTOP_PID`交给后台；`desktop_backend.py`以该PID创建`NetworkMonitor`。根身份须覆盖本实例Electron、Python及其实际子进程，不能按名称追踪所有同类进程。
 - `renderer.js`的`network.snapshot`调用进入`DesktopBackend._network_snapshot`；进入网络页、手动刷新及该页开启的三秒刷新才读取系统表，单项在途。普通业务快照和筛选不额外采网络或重连业务。
-- 默认界面定位`desktop_backend.py`与`renderer.js`，验证用`test_desktop_backend.py`和`electron_smoke.cjs`的受影响路径。原生表、归因和未知状态仍复用下文模块及测试；`network_ui.py`与Tk窗口验证仅在`--legacy-tk`适用。
+- 默认界面定位`desktop_backend.py`与`renderer.js`，验证用`test_desktop_backend.py`和`electron_smoke.cjs`的受影响路径。原生表、归因和未知状态仍复用下文模块及测试。旧 Tk 窗口的验证记录对应历史版本。
 
 
 ## 原生 API 与进程身份

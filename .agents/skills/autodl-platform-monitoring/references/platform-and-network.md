@@ -1,6 +1,6 @@
 # 平台、占用与网络故障
 
-适用AutoDL私有云适配器、资源新鲜度和电源门控。2026-11-16核对默认Electron通过`desktop_backend.py`调用既有worker；采集与门控契约继续由业务模块负责。下文Treeview、Tk窗口和旧黑框布局只用于`--legacy-tk`或历史证据，不是默认Electron布局要求；默认界面验证见[桌面技能](../../autodl-electron-desktop/SKILL.md)。2026-10-15起的日期与“实际／模拟”保留原范围，此次未重连平台。历史证据前缀及恢复方式见 [Windows与资料维护](../../autodl-maintenance/references/windows-and-data.md#历史证据定位)。
+适用AutoDL私有云适配器、资源新鲜度和电源门控。2026-11-16核对默认Electron通过`desktop_backend.py`调用既有worker；采集与门控契约继续由业务模块负责。下文 Treeview 和 Tk 窗口布局属于历史证据。当前界面验证见[桌面技能](../../autodl-electron-desktop/SKILL.md)。2026-10-15起的日期与“实际／模拟”保留原范围，此次未重连平台。历史证据前缀及恢复方式见 [Windows与资料维护](../../autodl-maintenance/references/windows-and-data.md#历史证据定位)。
 
 ## 电源请求与额度
 
@@ -21,7 +21,7 @@
 - 每轮按配置间隔共同采平台、Telemetry与名单。本人占用缺席须达到配置的连续可靠确认次数（默认2）；失败、缺入口、身份未知不算可靠缺席。图表使用过滤空位前的数据且按账号可见主机筛选，0空位不等于无数据。
 - “可开机”须当前完整列表的入口/UUID匹配已启用目标；本地targets本身不证明容器仍在。SSH是否配置独立展示，“可开机”也不表示已经启用自动电源操作。
 
-证据：2026-09-26实际只读`v0.6.10/account-scope.json`、`v0.6.11/live-names.json`；201/A100、202/TITAN RTX、203/V100占用回归见`tests/test_collectors.py`。2026-09-28实例入口与图表实际/模拟记录：`v0.7.0/verification.json`、`v0.7.0-dashboard/gui-live-verification.json`；2026-09-30`v0.8.1/platform-evidence.json`。当前昵称拆解已迁至`monitor_state.py:_instance_bindings_from_cell`，占用连续状态位于`occupancy.py`，展示资格位于`gui.py:discovery_rows`；回归`test_v070.py`、`test_gui.py`、`test_monitor_loop.py`。
+证据：2026-09-26实际只读`v0.6.10/account-scope.json`、`v0.6.11/live-names.json`；201/A100、202/TITAN RTX、203/V100占用回归见`tests/test_collectors.py`。2026-09-28实例入口与图表实际/模拟记录：`v0.7.0/verification.json`、`v0.7.0-dashboard/gui-live-verification.json`；2026-09-30`v0.8.1/platform-evidence.json`。当前昵称拆解已迁至`monitor_state.py:_instance_bindings_from_cell`，占用连续状态位于`occupancy.py`，展示资格位于`discovery.py:discovery_rows`；回归`test_v070.py`、`test_gui.py`、`test_monitor_loop.py`。
 
 ## 登录与请求生命周期
 

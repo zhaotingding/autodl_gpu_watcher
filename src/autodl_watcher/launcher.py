@@ -22,13 +22,12 @@ def installed_runtime() -> bool:
 
 def worker_command(task: str, *arguments: str) -> list[str]:
     """源码与安装版共用任务名称，解释器和冻结程序参数分别匹配实际入口。"""
-    modules = {"monitor": "autodl_watcher.main", "discover": "autodl_watcher.gui",
+    modules = {"monitor": "autodl_watcher.main", "discover": "autodl_watcher.discovery",
                "login": "autodl_watcher.login", "exe-icon": "autodl_watcher.exe_icon"}
     module = modules[task]
     if installed_runtime():
         return [project_python(), task, *arguments]
-    extra = ["--discover"] if task == "discover" else []
-    return [project_python(), "-s", "-u", "-m", module, *extra, *arguments]
+    return [project_python(), "-s", "-u", "-m", module, *arguments]
 
 
 def check_installed_environment() -> dict:
@@ -97,25 +96,33 @@ def child_environment(root: Path | None = None) -> dict[str, str]:
     return env
 
 
+_ENV_HINT = "请按README使用 conda run -n <项目环境> --no-capture-output python -s 启动，并在同环境执行 pip install --no-user -e ."
+
+
+def _source_environment():
+    prefix = Path(sys.prefix).resolve()
+    active = os.environ.get("CONDA_PREFIX", "")
+    name = os.environ.get("CONDA_DEFAULT_ENV", "")
+    if (not active or Path(active).resolve() != prefix or not (prefix / "conda-meta").is_dir()
+            or name.lower() in {"", "base", "root"} or sys.prefix != sys.base_prefix):
+        raise RuntimeError("需要专用Conda环境，不支持base、全局Python或venv。" + _ENV_HINT)
+    manager = os.environ.get("CONDA_EXE", "")
+    if manager and Path(manager).resolve().parent.parent == prefix:
+        raise RuntimeError("当前解释器属于Conda base。" + _ENV_HINT)
+    expected = os.environ.get("AUTODL_CONDA_ENV")
+    if expected and expected != name:
+        raise RuntimeError(f"Conda实际环境与指定环境不一致：{name} / {expected}。" + _ENV_HINT)
+    if sys.version_info < (3, 10):
+        raise RuntimeError("项目需要Python 3.10及以上，建议3.11。" + _ENV_HINT)
+    return prefix, name
+
+
 def check_environment() -> dict:
     """检查conda run实际选择的环境和依赖来源，不安装或修改任何配置。"""
     if installed_runtime():
         return check_installed_environment()
-    prefix = Path(sys.prefix).resolve()
-    active = os.environ.get("CONDA_PREFIX", "")
-    name = os.environ.get("CONDA_DEFAULT_ENV", "")
-    hint = "请按README使用 conda run -n <项目环境> --no-capture-output python -s 启动，并在同环境执行 pip install --no-user -e ."
-    if (not active or Path(active).resolve() != prefix or not (prefix / "conda-meta").is_dir()
-            or name.lower() in {"", "base", "root"} or sys.prefix != sys.base_prefix):
-        raise RuntimeError("需要专用Conda环境，不支持base、全局Python或venv。" + hint)
-    manager = os.environ.get("CONDA_EXE", "")
-    if manager and Path(manager).resolve().parent.parent == prefix:
-        raise RuntimeError("当前解释器属于Conda base。" + hint)
-    expected = os.environ.get("AUTODL_CONDA_ENV")
-    if expected and expected != name:
-        raise RuntimeError(f"Conda实际环境与指定环境不一致：{name} / {expected}。" + hint)
-    if sys.version_info < (3, 10):
-        raise RuntimeError("项目需要Python 3.10及以上，建议3.11。" + hint)
+    prefix, name = _source_environment()
+    hint = _ENV_HINT
     try:
         requirements = importlib.metadata.requires("autodl-gpu-watcher") or []
     except importlib.metadata.PackageNotFoundError:
@@ -161,7 +168,7 @@ def _version() -> bool:
 
 
 def gui_main(*, root: Path | None = None) -> None:
-    """桌面默认启动Electron，显式兼容入口保留旧Tk界面。"""
+    """使用项目环境启动 Electron 桌面。"""
     if "--check-environment" in sys.argv[1:]:
         try:
             print(json.dumps(check_environment(), ensure_ascii=False))
@@ -171,30 +178,31 @@ def gui_main(*, root: Path | None = None) -> None:
         return
     if _version():
         return
+    if "--legacy-tk" in sys.argv[1:]:
+        raise SystemExit("旧 Tk 界面已退役。移除 --legacy-tk 即可启动 Electron。")
     root = Path(root) if root is not None else application_root()
     log_path = root / ".ui/startup.log"
     streams = sys.stdout, sys.stderr
     previous_root = os.environ.get("AUTODL_APP_ROOT")
     try:
-        check_environment()  # GUI启动前检查，错误沿用现有日志和窗口提示。
+        preflight = os.environ.pop("AUTODL_PREFLIGHT_PYTHON", "")
+        if preflight and Path(preflight).resolve() == Path(sys.executable).resolve():
+            _source_environment()  # 仍核对项目环境身份；依赖导入已由同一解释器检查。
+        else:
+            check_environment()
         root = prepare_application(root)
         log_path.parent.mkdir(exist_ok=True)
+        try:
+            if log_path.stat().st_size >= 2 * 1024 * 1024:
+                log_path.replace(log_path.with_suffix(".log.1"))
+        except (FileNotFoundError, PermissionError):
+            pass  # 首次启动、另一个入口已轮转或仍持有日志，继续正常打开或唤回。
         with log_path.open("a", encoding="utf-8") as log:
             sys.stdout = sys.stderr = log  # GUI 的后台采样另有独立管道。
             try:
                 os.environ["AUTODL_APP_ROOT"] = str(root)
-                arguments = sys.argv[1:]
-                if "--legacy-tk" in arguments:
-                    sys.argv.remove("--legacy-tk")
-                    try:
-                        import tkinter  # noqa: F401；旧界面明确保留独立依赖提示。
-                    except ImportError as exc:
-                        raise RuntimeError("旧界面缺少Tcl/Tk，Linux请安装python3-tk。") from exc
-                    from .gui import main
-                    main()
-                else:
-                    from .electron_launcher import launch
-                    launch(arguments)
+                from .electron_launcher import launch
+                launch(sys.argv[1:])
             except Exception:
                 traceback.print_exc()
                 raise

@@ -3,11 +3,9 @@ from contextlib import redirect_stderr
 import io
 from pathlib import Path
 import tempfile
-import tkinter as tk
 import unittest
 from unittest.mock import patch
 
-from autodl_watcher import gui
 from autodl_watcher.paths import prepare_application
 
 
@@ -27,23 +25,3 @@ class FirstStartTest(unittest.TestCase):
                 platform.assert_not_called()
                 telemetry.assert_not_called()
                 self.assertFalse((folder / "state.json").exists())
-
-    def test_safe_defaults_open_settings_without_browser_or_monitor(self):
-        with tempfile.TemporaryDirectory() as directory:
-            folder = prepare_application(Path(directory))
-            with patch.object(gui, "ROOT", folder), patch.object(gui.WatcherWindow, "refresh") as refresh:
-                root = tk.Tk()
-                root.withdraw()
-                try:
-                    window = gui.WatcherWindow(root)
-                    root.update()
-                    self.assertIn("尚未配置", window.session_text.get())
-                    self.assertIsNone(window.process)
-                    self.assertFalse(window.live.get())
-                    self.assertFalse(window.training.ai.config.get("auto_generate"))
-                    self.assertIsNotNone(window.open_settings("servers"))
-                    refresh.assert_not_called()
-                finally:
-                    for timer in root.tk.call("after", "info"):
-                        root.after_cancel(timer)
-                    root.destroy()

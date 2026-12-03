@@ -47,6 +47,7 @@ def launch_environment(root, name, manager):
         bundle = Path(bundle).resolve()
         env["PATH"] = os.pathsep.join(item for item in env.get("PATH", "").split(os.pathsep)
                                       if item and not Path(item).resolve().is_relative_to(bundle))
+    env.pop("AUTODL_PREFLIGHT_PYTHON", None)
     env.update(PYTHONNOUSERSITE="1", PYTHONUTF8="1", AUTODL_CONDA_ENV=name,
                AUTODL_CONDA_EXE=manager)
     if getattr(sys, "frozen", False):
@@ -78,6 +79,9 @@ def start(arguments=None):
         raise LaunchError("Conda环境检查未返回有效结果：" + result.stdout[-1000:]) from None
     if actual.get("environment") != name:
         raise LaunchError("Conda实际选择的环境与指定名称不一致，已停止启动。")
+    interpreter = actual.get("python")
+    if isinstance(interpreter, str) and Path(interpreter).is_absolute():
+        env["AUTODL_PREFLIGHT_PYTHON"] = interpreter
     subprocess.Popen([*command, *forwarded], cwd=root, env=env, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      creationflags=flags, close_fds=True)  # GUI异常写入自己的startup.log；启动器不常驻。
