@@ -101,6 +101,16 @@ class NetworkSystemTest(unittest.TestCase):
                 system._processes(kernel)
         kernel.CloseHandle.assert_called_once_with(66)
 
+    def test_only_root_subtree_and_previously_owned_candidates_open_process_handles(self):
+        entries = [(1, 0, "system"), (7, 1, "desktop"), (8, 7, "backend"), (9, 8, "ssh"),
+                   (21, 20, "orphan"), (22, 21, "child"), (23, 1, "unrelated")]
+        entries.extend((pid, 1, "unrelated") for pid in range(100, 700))
+        with patch.object(system, "_process_entries", return_value=entries), \
+                patch.object(system, "_creation_time", return_value=100.0) as query:
+            processes = system._processes(Mock(), 7, {21: 99.0})
+        self.assertEqual([row.pid for row in processes], [7, 8, 9, 21, 22])
+        self.assertEqual([call.args[1] for call in query.call_args_list], [7, 8, 9, 21, 22])
+
     def test_read_failure_is_visible_and_does_not_discard_other_tables(self):
         process = system.ProcessInfo(os.getpid(), 1, "python.exe", 100.0)
         row = system.SocketInfo(os.getpid(), "TCP", "127.0.0.1", 100, "127.0.0.1", 101, "ESTABLISHED")

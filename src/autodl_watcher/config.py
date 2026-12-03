@@ -1,6 +1,6 @@
 from __future__ import annotations  # 配置加载模块 — 解析 config.yaml，提供所有类型安全的配置 dataclass。
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -176,7 +176,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:  # 读取 YAML 配
         raise ValueError("telemetry.retry_delay_seconds must be >= 0")
 
     return AppConfig(
-        monitor=MonitorConfig(**monitor),  # 把 YAML 字段展开为具名配置属性，供各模块统一读取。
+        monitor=MonitorConfig(**{item.name: _required(monitor, item.name) for item in fields(MonitorConfig)}),
         platform=PlatformConfig(
             page_url=str(platform["page_url"]),
             api_path_contains=str(platform["api_path_contains"]),
@@ -201,10 +201,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:  # 读取 YAML 配
             only_online=bool(telemetry.get("only_online", True)),
             settings_root=base_dir,
         ),
-        notification=NotificationConfig(**notification),
+        notification=NotificationConfig(console_enabled=notification.get("console_enabled", True),
+                                        email_enabled=_required(notification, "email_enabled"),
+                                        subject_prefix=_required(notification, "subject_prefix")),
         auto_start=AutoStartConfig(
             enabled=bool(auto_start.get("enabled", False)),
-            default_host=str(auto_start.get("default_host", "gpu-203")),
+            default_host=str(auto_start.get("default_host", "gpu-1")),
             dry_run=bool(auto_start.get("dry_run", True)),
             verify_before_start=bool(auto_start.get("verify_before_start", True)),
             recheck_delay_seconds=float(auto_start.get("recheck_delay_seconds", 1.0)),

@@ -207,12 +207,16 @@ class DesktopBackend:
                     self.release_candidates = self.session.get("release_candidates", [])
             elif line.startswith(HOSTS_PREFIX):
                 previous = {item["entry"]: item for item in self.hosts}
-                self.hosts = [{"entry": entry, "slots": slots,
-                    "eligibility": eligibility or previous.get(entry, {}).get("eligibility", "未核验")}
-                    for entry, slots, eligibility in json.loads(line[len(HOSTS_PREFIX):])]
+                hosts = []
+                for entry, slots, label, *capability in json.loads(line[len(HOSTS_PREFIX):]):
+                    old = previous.get(entry, {})
+                    # 周期主机采样仅更新空位。新发现的行须有明确的布尔资格才能规划电源。
+                    hosts.append({"entry": entry, "slots": slots, "eligibility": label or old.get("eligibility", "未核验"),
+                                  "can_start": old.get("can_start", False) if label is None else len(capability) == 1 and capability[0] is True})
+                self.hosts = hosts
             elif line.startswith(GPU_PREFIX):
                 incoming = json.loads(line[len(GPU_PREFIX):])
-                self.gpu_snapshot = (dict(self.gpu_snapshot, error=incoming["error"])
+                self.gpu_snapshot = (dict(self.gpu_snapshot, error=incoming["error"], error_kind=incoming.get("error_kind", ""))
                     if incoming.get("error") and not incoming.get("samples") and self.gpu_snapshot.get("samples") else incoming)
             elif line.startswith(REPORT_PREFIX):
                 report = json.loads(line[len(REPORT_PREFIX):])
@@ -391,7 +395,7 @@ class DesktopBackend:
         if not entry or not user:
             raise ValueError("请选择服务器入口并填写占用列表中的本人用户名")
         poll = positive_seconds(str(values.get("poll", 60)))
-        verified = any(item["entry"] == entry and item["eligibility"] == "可开机" for item in self.hosts)
+        verified = any(item["entry"] == entry and item.get("can_start") is True for item in self.hosts)
         live = not self.debug and values.get("live") is True and verified
         target = next((item for item in self.config.auto_start.targets if item.machine_name == entry and item.enabled and item.instance_uuid), None)
         if live and (target is None or not self.config.auto_start.enabled):

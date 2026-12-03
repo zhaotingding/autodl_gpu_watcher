@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 import requests
 
 from autodl_watcher import ai_credentials, telemetry_auth
-from autodl_watcher.collectors.telemetry import TelemetryApiCollector, TelemetryUnavailable
+from autodl_watcher.collectors.telemetry import TelemetryApiCollector, TelemetryAuthenticationRequired, TelemetryUnavailable
 from autodl_watcher.yaml_settings import read_settings, write_settings
 
 
@@ -181,6 +181,18 @@ class TelemetryFormAuthTest(unittest.TestCase):
         self.assertEqual(self.session.post.call_args.args[0], "https://new-gpu.example.invalid/login")
         self.assertEqual(self.session.get.call_args.args[0], endpoint)
         self.assertNotIn("gpu.example.invalid", {cookie.domain for cookie in self.session.cookies})
+
+    def test_existing_worker_keeps_only_its_bound_origin_after_settings_change(self):
+        # 首轮 GET 之前改到另一来源，同一 worker 仍只向原主机提交它自己的凭据。
+        self.save(endpoint="https://other.example.invalid/api")
+        self.collector.collect()
+        self.assertEqual(self.session.post.call_args.args[0], "https://gpu.example.invalid/login")
+        self.assertEqual(self.session.get.call_args.args[0], ENDPOINT)
+        self.assertIsNone(telemetry_auth.request_auth(ENDPOINT, self.root))
+        with patch.object(ai_credentials, "read_secret", return_value=""):
+            with self.assertRaisesRegex(TelemetryAuthenticationRequired, "尚未保存"):
+                self.collector.collect()
+        self.assertEqual(self.session.get.call_count, 1)
 
     def test_changed_password_reauthenticates_without_waiting_for_old_failure_cooldown(self):
         self.session.post.side_effect = requests.Timeout("old login")

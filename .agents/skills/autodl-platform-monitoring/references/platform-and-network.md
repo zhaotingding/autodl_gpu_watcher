@@ -38,6 +38,8 @@
 
 证据：2026-09-26隐私模拟`tests/test_collectors.py`；v0.6.9模拟及实际只读恢复`v0.6.9/response-recovery.json`；v0.7.0登录业务超时模拟`tests/test_v070.py`；2026-10-14响应释放模拟`tests/test_platform_resources.py`及`docs/重构验收记录.md`。不得把Playwright的资源生命周期与下面requests非stream行为混为一谈。
 
+同轮只读占用和展示可以复用同一次实例列表；发出电源动作前仍重新取当时的权威状态。异源修改采集站时，已启动的 worker 只沿用自己的认证来源，密码按目的 origin 从系统凭据读取。规则判定使用结构化字段，用户界面的文案可以独立调整。相关用例见 `test_monitor_loop.py` 和 `test_telemetry_form_auth.py`。
+
 ## 人工重新登录的资料交接（2026-10-16）
 
 适用：普通 Edge 的 native_login_profile 交接给监控 browser_profile；仅在排查重新登录无效、profile 占用或修改 login.py 时读取。

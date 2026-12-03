@@ -11,7 +11,7 @@ import requests
 
 from ..config import TelemetryConfig, validate_telemetry_endpoint
 from ..models import GpuSample, PlatformHost
-from ..telemetry_auth import TelemetryAuthError, origin, request_auth
+from ..telemetry_auth import TelemetryAuthError, credentials_for, origin, site_policy
 from ..network_activity import attach_requests
 
 
@@ -62,10 +62,12 @@ def filter_samples_to_platform_candidates(
 
 class TelemetryUnavailable(RuntimeError):
     """GPU HTTP 快照不可用或处于退避期，不能用于开机判断。"""
+    error_kind = "unavailable"
 
 
 class TelemetryAuthenticationRequired(TelemetryUnavailable):
     """GPU 采集站需要认证；与 AutoDL 平台登录会话无关。"""
+    error_kind = "authentication"
 
 
 class TelemetryApiCollector:  # Telemetry API 采集器 — 通过 HTTP GET 拉取物理 GPU 实时数据。
@@ -75,6 +77,11 @@ class TelemetryApiCollector:  # Telemetry API 采集器 — 通过 HTTP GET 拉�
         self._failed_rounds = 0
         self._retry_at = 0.0
         self._site_auth = None
+        self._settings_root = getattr(config, "settings_root", None)
+        try:
+            self._policy = site_policy(config.endpoint, self._settings_root)
+        except TelemetryAuthError:
+            self._policy = None  # 配置读取失败由 collect 在发请求前重新核验并报告。
         self._form_authenticated = False  # 只复用此Session的内存Cookie，不写个人浏览器或磁盘。
         self._session = requests.Session()  # 复用 HTTP 连接；默认仍遵循此进程的代理环境。
         attach_requests(self._session, "GPU采集站")  # 登录与采样复用原Session，记录请求实际端点且不读取凭据。
@@ -111,7 +118,8 @@ class TelemetryApiCollector:  # Telemetry API 采集器 — 通过 HTTP GET 拉�
     def collect(self) -> list[GpuSample]:
         endpoint = validate_telemetry_endpoint(self.config.endpoint)  # 本地配置错误不计入网络退避。
         try:
-            auth = request_auth(endpoint, getattr(self.config, "settings_root", None))
+            self._policy = site_policy(endpoint, self._settings_root, self._policy)
+            auth = credentials_for(endpoint, self._policy)
         except TelemetryAuthError as exc:
             raise TelemetryAuthenticationRequired(f"GPU 采集站认证待配置：{exc}") from None
         identity = (origin(endpoint), auth)  # 同站点密码、方式或开关变化后，不得沿用旧身份Cookie。

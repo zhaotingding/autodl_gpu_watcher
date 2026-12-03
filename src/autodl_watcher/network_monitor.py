@@ -57,9 +57,10 @@ class NetworkSnapshot:
 
 
 class NetworkMonitor:
-    def __init__(self, root_pid=None, *, reader=read_system_snapshot, history_limit=300):
+    def __init__(self, root_pid=None, *, reader=None, history_limit=300):
         self.root_pid = os.getpid() if root_pid is None else root_pid  # 只追踪当前 GUI 实例，不按程序名扩大范围。
-        self.reader, self.history_limit = reader, max(0, history_limit)
+        self.reader = reader if reader is not None else lambda: read_system_snapshot(self.root_pid, self._owned)
+        self.history_limit = max(0, history_limit)
         self._root_started = None
         self._owned = {}  # PID 必须与创建时间一起匹配，防止操作系统复用 PID 后误归属。
         self._current, self._history = {}, []

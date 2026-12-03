@@ -205,11 +205,3 @@ class TrainingConnection:  # 每个训练监控保留自己的SSH进程；不借
         with self._lifecycle:
             self.closed = True
             self._discard()
-
-
-def collect_remote(server, previous=()):  # 单次诊断入口；GUI使用TrainingConnection跨轮次复用。
-    connection = TrainingConnection(server)
-    try:
-        return connection.collect(previous)
-    finally:
-        connection.close()

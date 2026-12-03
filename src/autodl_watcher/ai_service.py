@@ -143,6 +143,7 @@ class AIService:
             entry["message"] = value.get("generation_note", "专用规则已生成")
         if value:
             if value.get("rule_origin") == "local" and entry.get("profile"):
+                error = "AI返回空规则"
                 entry["message"] = "更新失败，AI返回空规则；保留原专用规则，未自动重试"
                 value = {key: item for key, item in value.items() if key not in {"profile", "rule_origin", "generation_note"}}
             entry.update(value)

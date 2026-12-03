@@ -208,7 +208,7 @@ class TrainingService:
     @staticmethod
     def _parsed(tracker, result, reparse=False):
         tracker = tracker.fork()
-        snapshot = tracker.update(result)
+        snapshot = tracker.update(result, reparse=reparse)
         if reparse:
             snapshot.update(received_at=result["received_at"], error=result.get("error", ""))
         return TrainingResult(snapshot, tracker, reparse)

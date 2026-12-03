@@ -7,6 +7,7 @@ import sys
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta
+from functools import cache
 
 
 from .autostart import AutoStartCoordinator, format_start_result, select_target
@@ -25,7 +26,7 @@ from .evaluator import AvailabilityEvaluator
 from .login import LocalStartupError, interactive_login
 from .notifiers import EmailNotifier
 from .state_store import JsonStateStore
-from .session import REPORT_PREFIX, emit_gpu_samples, emit_platform_hosts, emit_session
+from .session import REPORT_PREFIX, emit_gpu_samples, emit_platform_hosts, emit_session, write_worker_line
 
 
 from .monitor_state import _format_entry_slots, _restore_recent_evaluator_state
@@ -160,7 +161,7 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
         else f"固定 {selected_targets[0].machine_name}"
     )
 
-    print(f"模式：{auto_mode} · {entry_mode} · 每 {config.monitor.poll_seconds:g} 秒采样", flush=True)
+    write_worker_line(f"模式：{auto_mode} · {entry_mode} · 每 {config.monitor.poll_seconds:g} 秒采样")
 
     monitor_entry = selected_entry.removeprefix("autodl-") if selected_entry else f"{selected_host}（自动选择）"
     cycles = 0
@@ -180,7 +181,7 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
                 platform_session_verified = True
                 emit_session("valid", "登录会话有效，平台主机接口已核验")
                 if login_validation_pending:
-                    print( f"[{datetime.now():%H:%M:%S}] 登录验证成功，平台主机接口已恢复，继续监控。", flush=True, )
+                    write_worker_line(f"[{datetime.now():%H:%M:%S}] 登录验证成功，平台主机接口已恢复，继续监控。")
                     login_validation_pending = False
                 platform_hosts = [
                     item for item in all_platform_hosts if item.host == selected_host
@@ -188,13 +189,15 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
                 if not platform_hosts or (selected_entry and selected_entry not in platform_hosts[0].source_names):
                     raise PlatformTransientError("所选主机或入口不在当前账号的实时主机列表中")
                 selected_instance_state = None
+                # 完整翻页结果仅复用在本轮展示与占用归属核对；异常不缓存，下一轮另建查询。
+                read_instances = cache(platform_collector.get_account_instances)
                 selected_instance_error = False
                 selected_instance_missing = False
                 if selected_entry is not None and selected_targets[0].instance_uuid:  # 所选实例状态按UUID查询，不由弹窗来源推断。
                     target = selected_targets[0]
                     try:
                         selected_instance_state = platform_collector.get_instance_state(
-                            target.instance_uuid, target.machine_name)
+                            target.instance_uuid, target.machine_name, read_instances=read_instances)
                     except PlatformAuthenticationError:
                         raise
                     except Exception as exc:
@@ -210,6 +213,7 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
                 if selected_account_clear and not previous_account_clear:
                     evaluator.rearm_host(selected_host)  # 先前被未知占用抑制的达标事件可再次触发。
                 previous_account_clear = selected_account_clear
+                running_gpu = False
                 if selected_instance_error:
                     selected_instance_text = (
                         "配置实例不存在或ID已过期" if selected_instance_missing else "查询失败"
@@ -218,9 +222,10 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
                     selected_instance_text = "未配置实例" if not selected_targets or not selected_targets[0].instance_uuid else "待确认"
                 else:
                     status, mode = selected_instance_state.get("status"), selected_instance_state.get("start_mode")
+                    running_gpu = (status, mode) == ("running", "gpu")
                     selected_instance_text = (
                         "无卡运行" if (status, mode) == ("running", "non_gpu")
-                        else "有卡运行" if (status, mode) == ("running", "gpu")
+                        else "有卡运行" if running_gpu
                         else "已关机" if status == "shutdown" else f"{status}/{mode}"
                     )
                 all_gpu_samples = telemetry_collector.collect()  # 1b. 从 Telemetry API 采集物理 GPU 显存快照（HTTP GET）
@@ -265,7 +270,7 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
                     trigger_events = []
 
                 observation = occupancy.collect(platform_host, selected_gpu_samples,
-                                                selected_account_clear, stop_requested)
+                                                selected_account_clear, stop_requested, read_instances=read_instances)
                 if observation is None:
                     break
                 occupancy_summary, fresh_occupancy_positive = observation
@@ -311,7 +316,7 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
                             evaluator.rearm_host(selected_host)  # 请求根本没有成功落地时，不能让 evaluator 的 alerted 锁住后续重试。
                         if result.status in {"request_failed", "recheck_failed", "shutdown_failed", "switch_failed", "instance_state_blocked", "quota_blocked"}:
                             result_text = _red_terminal_text(result_text)
-                        print(result_text, flush=True)
+                        write_worker_line(result_text)
 
                 state_store.save(
                     {
@@ -320,27 +325,35 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
                         "evaluator": evaluator.export_state(),
                     }
                 )
+                level = "success" if running_gpu else "normal"
                 if not selected_auto_start.enabled:
                     action_text = "仅监控，不执行开机或关机"
                     if occupancy.last_occupancy_failed:
+                        level = "error"
                         action_text += "；占用采集失败，等待重试"
                     elif selected_instance_error:
+                        level = "error"
                         action_text += "；实例查询失败，等待重试"
                 elif starter.quota_blocked is not None:
+                    level = "error"
                     action_text = "额度不足，暂停自动开机"
                 elif occupancy.account_occupancy_conflict:
+                    level = "error"
                     action_text = "占用证据冲突，暂停开机并复核"
                 elif occupancy.occupancy_identity_unresolved:
+                    level = "error"
                     action_text = "占用身份未确认，暂停开机并复核"
                 elif starter.pending_switch:
                     action_text = "等待无卡实例关机，复核后有卡开机"
                 elif occupancy.pending_start_until > time.monotonic():
                     action_text = "开机已受理，等待有卡运行确认"
                 elif occupancy.last_occupancy_failed:
+                    level = "error"
                     action_text = "占用采集失败，等待重试"
-                elif selected_instance_text == "有卡运行":
+                elif running_gpu:
                     action_text = "继续监控"
                 elif selected_instance_error:
+                    level = "error"
                     action_text = "实例查询失败，等待重试"
                 elif occupancy.self_occupancy_known and occupancy.owned_instances and not selected_account_clear:
                     action_text = "本账号已有有卡实例，继续监控"
@@ -354,36 +367,34 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
                     action_text = "继续监控"
                 status_line = (f"[{now:%H:%M:%S}] 监控{monitor_entry} | 实例状态：{selected_instance_text} | 动作：{action_text} | "
                                f"空闲：{entry_slots}")
-                level = ("error" if starter.quota_blocked is not None or any(term in action_text for term in ("失败", "冲突", "未确认"))
-                         else "success" if selected_instance_text == "有卡运行" else "normal")
                 lines = [status_line, f"  {occupancy_summary}"]  # 当前状态不持久化；GUI只使用首行摘要。
                 if args.ui:
                     emit_gpu_samples(all_gpu_samples, all_platform_hosts, config.monitor.stale_after_seconds,
                                      collected_at=gpu_collected_at, poll_seconds=config.monitor.poll_seconds,
                                      next_sample_at=next_sample_at)
-                    print(REPORT_PREFIX + json.dumps({"lines": lines, "level": level}, ensure_ascii=False), flush=True)
+                    write_worker_line(REPORT_PREFIX + json.dumps({"lines": lines, "level": level}, ensure_ascii=False))
                 else:
                     text = "\n".join(lines)
-                    print(_red_terminal_text(text) if level == "error" else _green_terminal_text(text) if level == "success" else text, flush=True)
+                    write_worker_line(_red_terminal_text(text) if level == "error" else _green_terminal_text(text) if level == "success" else text)
             except PowerConfirmationError as exc:
                 message = f"本次电源请求未发送，后续操作已停止：{exc}"
                 if args.ui:
                     emit_session("unknown", message)
-                print("WATCHER_STATUS " + message, flush=True)
+                write_worker_line("WATCHER_STATUS " + message)
                 break
             except PlatformAuthenticationError as exc:
                 if args.ui:
                     emit_gpu_samples([], [], config.monitor.stale_after_seconds, "本轮采集不可用")
                 emit_session("invalid", f"登录会话失效，请重新登录：{exc}")
                 if args.no_login:
-                    print(_red_terminal_text(f"[{datetime.now():%H:%M:%S}] 监控{monitor_entry} | 登录已失效 | 动作：监控已停止，请重新登录"), flush=True)
+                    write_worker_line(_red_terminal_text(f"[{datetime.now():%H:%M:%S}] 监控{monitor_entry} | 登录已失效 | 动作：监控已停止，请重新登录"))
                     raise SystemExit(3) from None  # GUI收到明确状态，避免预期认证失败变成PyInstaller堆栈。
                 now = datetime.now()  # v0.5.2：明确登录页、HTTP认证状态或业务登录超时才进入人工登录恢复。
-                print(f"[{now:%H:%M:%S}] 登录会话确认失效：{exc}", flush=True)
+                write_worker_line(f"[{now:%H:%M:%S}] 登录会话确认失效：{exc}")
                 platform_collector.close()
                 try:
                     interactive_login(config, reason="expired")
-                    print( f"[{datetime.now():%H:%M:%S}] 登录资料已更新；下一轮将验证主机接口，验证成功后再恢复监控。", flush=True, )
+                    write_worker_line(f"[{datetime.now():%H:%M:%S}] 登录资料已更新；下一轮将验证主机接口，验证成功后再恢复监控。")
                     login_validation_pending = True
                     occupancy.self_occupancy_known = False  # 登录会话更新后重新确认本人占用，不沿用更新前的判断。
                     occupancy.owned_instances = []
@@ -392,31 +403,31 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
                     occupancy.pending_start_machine = ""
                     evaluator.rearm_host(selected_host)
                 except Exception as login_exc:
-                    print( f"[{datetime.now():%H:%M:%S}] 登录恢复失败：{login_exc}", flush=True, )
+                    write_worker_line(f"[{datetime.now():%H:%M:%S}] 登录恢复失败：{login_exc}")
             except LocalStartupError as exc:
                 if args.ui:
                     emit_gpu_samples([], [], config.monitor.stale_after_seconds, "本轮采集不可用")
                 emit_session("unknown", f"本地启动失败：{exc}")
-                print(_red_terminal_text(f"[{datetime.now():%H:%M:%S}] 监控{monitor_entry} | 本地启动失败 | 动作：监控已停止：{exc}"), flush=True)
+                write_worker_line(_red_terminal_text(f"[{datetime.now():%H:%M:%S}] 监控{monitor_entry} | 本地启动失败 | 动作：监控已停止：{exc}"))
                 raise SystemExit(5) from None  # 缺少系统组件须先修复，持续重试没有作用。
             except TelemetryUnavailable as exc:
                 if args.ui:
-                    emit_gpu_samples([], [], config.monitor.stale_after_seconds, str(exc))
-                print(_red_terminal_text(f"[{datetime.now():%H:%M:%S}] 监控{monitor_entry} | {exc} | 动作：{retry_action}"), flush=True)
+                    emit_gpu_samples([], [], config.monitor.stale_after_seconds, str(exc), error_kind=exc.error_kind)
+                write_worker_line(_red_terminal_text(f"[{datetime.now():%H:%M:%S}] 监控{monitor_entry} | {exc} | 动作：{retry_action}"))
             except PlatformTransientError as exc:
                 if args.ui:
                     emit_gpu_samples([], [], config.monitor.stale_after_seconds, "本轮采集不可用")
                 if not platform_session_verified:  # 后续入口或数据故障不否定本轮已成功的会话核验。
                     emit_session("unknown", f"平台请求异常，无法确认会话：{exc}")
                 now = datetime.now()  # 页面/API 慢、超时、429、5xx 都属于数据采集瞬时故障。 不弹登录窗口，不修改本人占用状态，也绝不发送开机请求。
-                print(_red_terminal_text(f"[{now:%H:%M:%S}] 监控{monitor_entry} | 本轮采集暂时失败 | 动作：{retry_action}：{exc}"), flush=True)
+                write_worker_line(_red_terminal_text(f"[{now:%H:%M:%S}] 监控{monitor_entry} | 本轮采集暂时失败 | 动作：{retry_action}：{exc}"))
             except Exception as exc:
                 if args.ui:
                     emit_gpu_samples([], [], config.monitor.stale_after_seconds, "本轮采集不可用")
                 if not platform_session_verified:
                     emit_session("unknown", f"主机接口核验失败，无法确认会话：{exc}")
                 now = datetime.now()  # 本轮任意环节抛异常时报告当前状态，不中断循环。
-                print(_red_terminal_text(f"[{now:%H:%M:%S}] 监控{monitor_entry} | 本轮采集失败 | 动作：等待重试：{exc}"), flush=True)
+                write_worker_line(_red_terminal_text(f"[{now:%H:%M:%S}] 监控{monitor_entry} | 本轮采集失败 | 动作：等待重试：{exc}"))
 
             cycles += 1  # 控制循环间隔：睡眠到距离上次开始正好 poll_seconds
             if args.max_cycles and cycles >= args.max_cycles:
@@ -425,7 +436,7 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
             while not stop_requested() and time.monotonic() < deadline:
                 time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))  # 分段等待以便及时响应 GUI 停止文件。
     except KeyboardInterrupt:
-        print("\n收到 Ctrl+C，正在保存状态并退出……")  # Ctrl+C → 保存状态后优雅退出
+        write_worker_line("\n收到 Ctrl+C，正在保存状态并退出……")  # Ctrl+C → 保存状态后优雅退出
         state_store.save(
             {
                 "saved_at": datetime.now().isoformat(),
@@ -441,4 +452,4 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
         finally:
             telemetry_collector.close()
             platform_collector.close()
-        print("监控已安全停止。")
+        write_worker_line("监控已安全停止。")

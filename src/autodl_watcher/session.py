@@ -32,11 +32,11 @@ def emit_session(status, message, *, account=None, release_candidates=()):  # �
 
 
 def emit_gpu_samples(samples, hosts, stale_after_seconds, error="", *, collected_at=None,
-                     poll_seconds=None, next_sample_at=None):  # 图表只展示当前账号可见主机；复用本轮数据，不额外轮询。
+                     poll_seconds=None, next_sample_at=None, error_kind=""):  # 图表只展示当前账号可见主机；复用本轮数据，不额外轮询。
     visible = {host.host for host in hosts} | {entry for host in hosts for entry in host.source_names}
     rows = [dict(asdict(sample), observed_at=sample.observed_at.isoformat())
             for sample in samples if sample.host in visible]
-    payload = {"samples": rows, "stale_after_seconds": stale_after_seconds, "error": error}
+    payload = {"samples": rows, "stale_after_seconds": stale_after_seconds, "error": error, "error_kind": error_kind}
     if not error:
         payload["collected_at"] = (collected_at or datetime.now()).isoformat()  # 失败消息不能伪造新采集时间。
         if poll_seconds is not None:

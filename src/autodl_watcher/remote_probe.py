@@ -80,24 +80,56 @@ def training_roots(processes, script_names, project):  # 默认结合运行证�
     return result
 
 
-def read_log(path):  # 只读普通文件的有限首尾；不加载pickle、检查点或执行日志内容。
+def read_log(path, signature=None, *, skip_unchanged=False):
     result = {"path": str(path)}
     try:
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
-            info = os.fstat(stream.fileno())
+        # 在同一只读描述符上验证权限、类型和任务原身份，避免检查后打开另一个 inode。
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOCTTY", 0))
+        try:
+            info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-                raise ValueError("不是本人普通日志文件")
-            head = stream.read(16384)
-            offset = max(len(head), info.st_size - 65536)
-            stream.seek(offset)
-            tail = stream.read(65536)
+                return dict(result, error="日志不再是当前用户的普通文件")
+            identity = f"{info.st_dev}:{info.st_ino}"
+            if signature and signature[0] != identity:
+                return dict(result, error="原日志已轮转，同路径文件身份已变化")
+            if skip_unchanged and signature == [identity, info.st_size, info.st_mtime_ns]:
+                return dict(result, unchanged=True)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                head = stream.read(16384)
+                offset = max(len(head), info.st_size - 65536)
+                stream.seek(offset)
+                tail = stream.read(65536)
+        finally:
+            os.close(fd)
         if offset > len(head):
-            tail = tail.partition(b"\n")[2]  # 从行中间开始时丢弃不完整行。
+            tail = tail.partition(b"\n")[2]
         result.update(head=head.decode("utf-8", "replace"), tail=tail.decode("utf-8", "replace"),
-                      size=info.st_size, gap=offset > len(head), modified_at=info.st_mtime, identity=f"{info.st_dev}:{info.st_ino}")
+                      size=info.st_size, gap=offset > len(head), modified_at=info.st_mtime,
+                      modified_ns=info.st_mtime_ns, identity=identity)
+    except PermissionError:
+        result["error"] = "当前用户没有日志读取权限"
     except (OSError, ValueError) as exc:
         result["error"] = f"日志不可读：{type(exc).__name__}"
     return result
+
+
+def history_task(previous, live_keys):
+    alive = previous["key"] in live_keys
+    task = {k: v for k, v in previous.items() if k not in ("was_alive", "log_paths", "log_signatures")}
+    task.update(alive=alive, gpu_memory_mb=None, gpu_memory_by_device=[], logs_from_reference=True)
+    paths = previous.get("log_paths", [])[:4]
+    signatures = previous.get("log_signatures") or []
+    stable = not alive and previous.get("was_alive") is False
+    logs = []
+    for i, path in enumerate(paths):
+        signature = signatures[i] if i < len(signatures) else None
+        if not signature:
+            logs.append({"path": path, "error": "历史引用的原日志身份未核验"})
+        else:
+            logs.append(read_log(path, signature, skip_unchanged=stable))
+    if stable and all(log.get("unchanged") for log in logs):
+        return dict(task, unchanged=True)
+    return dict(task, logs=logs)
 
 
 def read_complete_log(path, identity, limit=4 * 1024 * 1024):
@@ -503,7 +535,7 @@ def collect(request):  # 只读命令分派。健康检查不会扫描进程、�
     if scan_ok:
         for previous in request.get("previous", [])[:32]:
             if previous["key"] not in keys | launcher_keys:
-                tasks.append(dict(previous, alive=previous["key"] in live_keys, gpu_memory_mb=None, gpu_memory_by_device=[], logs=[read_log(path) for path in previous.get("log_paths", [])[:4]]))
+                tasks.append(history_task(previous, live_keys))
     return {"observed_at": time.time(), "tasks": tasks, "gpus": gpus, "gpu_error": gpu_error,
             "gpu_processes": process_rows, "scan_ok": scan_ok, "utc_offset": time.strftime("%z"), "container": container, "user": pwd.getpwuid(os.getuid()).pw_name}
 

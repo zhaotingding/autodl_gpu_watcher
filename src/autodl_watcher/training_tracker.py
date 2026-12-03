@@ -16,23 +16,67 @@ class TrainingTracker:
         self.rule_lookup = rule_lookup
         self.known = {}
         self.references = {}
+        self.history_logs = {}  # 最近可回查任务的已读日志，供退出后的身份核对和本地重解析。
 
     def fork(self):
         """后台解析拥有独立历史；过时代次结果不能修改当前跟踪器。"""
         tracker = TrainingTracker(self.server, self.rule_lookup)
         tracker.known = self.known.copy()
         tracker.references = self.references.copy()
+        tracker.history_logs = self.history_logs.copy()
         return tracker
 
     def previous(self):
         return list(self.references.values())[-32:]
 
-    def update(self, snapshot):
+    def update(self, snapshot, *, reparse=False):
         now = snapshot["observed_at"]
         cards = []
-        for task in snapshot["tasks"]:
+        tasks = []
+        observed = snapshot["tasks"]
+        work = list(observed)
+        if reparse:
+            # 不完整采样可能只有状态提示；刚完成的专用规则仍须覆盖本地已留存的退出任务。
+            reported = {task["key"] for task in observed}
+            work.extend(dict(self.known[key], logs=logs) for key, logs in self.history_logs.items()
+                        if key not in reported and not self.known[key].get("alive"))
+        for task in work:
             key = task["key"]
             previous = self.known.get(key, {})
+            if reparse and previous and not task.get("alive") and key not in self.references:
+                tasks.append(dict(task, logs=[]))
+                cards.append(deepcopy(previous))  # 已超出原文保留范围，重解析不能用空片段改写旧卡。
+                continue
+            raw_logs = task.get("logs", [])
+            issues = dict(task.get("log_issues", {}))
+            reused = bool(task.get("unchanged"))
+            if reused:
+                raw_logs = self.history_logs[key]
+            elif (not task.get("alive") or task.get("logs_from_reference")) and key in self.history_logs:
+                # 同一路径换文件或失去权限时，只保留该任务先前读到的证据。
+                cached = {item["path"]: item for item in self.history_logs[key]}
+                expanded = []
+                reused = bool(raw_logs) and not task.get("alive") and not previous.get("alive")
+                for log in raw_logs:
+                    if log.get("unchanged"):
+                        expanded.append(cached[log["path"]])
+                    elif log.get("error"):
+                        issues[log["path"]] = log["error"]
+                        expanded.append(cached.get(log["path"], log))
+                    else:
+                        reused = False
+                        expanded.append(log)
+                raw_logs = expanded
+            # 传给本地显式 reparse 的快照含所有已留存的片段及本轮来源状态。
+            task = dict(task, logs=raw_logs, log_issues=issues)
+            task.pop("unchanged", None)
+            task.pop("logs_from_reference", None)
+            tasks.append(task)
+            if reused and not reparse:
+                card = dict(previous, log_issues=issues)
+                self.known[key] = card
+                cards.append(deepcopy(card))
+                continue
             logs = [item for item in task.get("logs", []) if "error" not in item]
             parsed = [(log, parse_progress(log_text(log), snapshot.get("utc_offset", "+0000"), expected_pid=task["pid"])) for log in logs]
             if parsed:
@@ -69,7 +113,8 @@ class TrainingTracker:
                     partial = adapted["progress_line"] is not None and adapted["progress_line"] not in {index for index, _ in events}
                     progress = adapted
                     rule_status = "专用规则已启用：" + entry["profile"]["name"]
-                    if entry.get("message", "").startswith(("更新失败", "正在更新", "规则保存失败")):
+                    # 旧规则无状态字段时保留原说明；状态判断不解析用户可见文案。
+                    if entry.get("request_state") != "completed" and entry.get("message"):
                         rule_status += " · " + entry["message"]
                     if partial:
                         rule_status += " · 最新未覆盖行使用默认解析"
@@ -124,7 +169,17 @@ class TrainingTracker:
             self.known[key] = card
             self.references[key] = {k: task[k] for k in ("key", "pid", "name", "started_at", "gpu_indices", "gpu_memory_mb", "user", "cwd", "tmux_session") if k in task}
             self.references[key]["log_paths"] = [log["path"] for log in task.get("logs", [])]
-            cards.append(card)
+            self.references[key]["was_alive"] = alive
+            # 活跃样本也绑定身份；首次发现退出时就不能错读新任务占用的同名文件。
+            self.history_logs[key] = raw_logs
+            self.references[key]["log_signatures"] = [
+                [log["identity"], log.get("size"), log.get("modified_ns")] if log.get("identity") else None
+                for log in raw_logs]
+            cards.append(dict(card))  # 历史前缀仅用于本轮展示，不能反复累加到复用的卡片。
+        # 本地重解析更新跟踪器缓存，不将补算的任务伪装成本轮实际观测。
+        if len(work) != len(observed):
+            del tasks[len(observed):]
+            del cards[len(observed):]
         if not snapshot["scan_ok"]:
             existing = {card["key"] for card in cards}
             cards.extend(dict(card, level="error" if card["level"] == "error" else "warning",
@@ -136,9 +191,17 @@ class TrainingTracker:
                 and other.get("started_at", 0) > card.get("started_at", 0) for other in cards))
             if card["history"]:
                 card["status"] = "历史运行 · " + card["status"]
+            if card.get("log_issues"):
+                note = "；".join(f"{Path(path).name}：{error}" for path, error in card["log_issues"].items())
+                card["details_note"] = note + "。相关来源仅展示本任务此前留存的证据。"
+                card["status"] += " · " + note
         # 探针最多回查最近 32 条引用；更早运行只保留卡片和错误事实，不保留大原文。
         self.references = dict(list(self.references.items())[-32:])
+        self.history_logs = {key: logs for key, logs in self.history_logs.items() if key in self.references}
         keep_raw = set(self.references) | {card["key"] for card in cards if card.get("alive")}
+        for task in tasks:
+            if task["key"] not in keep_raw:
+                task["logs"] = []  # 显式重解析用的快照也遵守同一原文上限。
         note = "此历史运行已超出最近32条原文保留范围；进度与错误摘要仍保留，请按日志路径查看服务器原文。"
         for key, card in self.known.items():
             if key not in keep_raw and card.get("details"):
@@ -146,5 +209,5 @@ class TrainingTracker:
         for card in cards:
             if card["key"] not in keep_raw and card.get("details"):
                 card.update(details="", details_note=note)
-        return dict(snapshot, cards=sorted(cards, key=lambda card: (not card.get("alive", False), -card.get("started_at", 0))),
+        return dict(snapshot, tasks=tasks, cards=sorted(cards, key=lambda card: (not card.get("alive", False), -card.get("started_at", 0))),
                     received_at=time.time(), error="" if snapshot["scan_ok"] else "进程列表读取不完整")

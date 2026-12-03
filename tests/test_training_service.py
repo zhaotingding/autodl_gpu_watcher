@@ -46,9 +46,9 @@ class BackgroundTrainingTest(unittest.TestCase):
         main_thread = threading.get_ident()
         parsed_threads, applied_threads = [], []
         original = TrainingTracker.update
-        def update(tracker, value):
+        def update(tracker, value, **kwargs):
             parsed_threads.append(threading.get_ident())
-            return original(tracker, value)
+            return original(tracker, value, **kwargs)
         self.service.on_snapshot = lambda server_id, value: applied_threads.append(threading.get_ident())
         with patch.object(TrainingTracker, "update", update):
             self.service.receive(("s", 0, snapshot(), ""))
@@ -181,10 +181,10 @@ class BackgroundTrainingTest(unittest.TestCase):
         prior_tracker, prior_snapshot = state["tracker"], state["snapshot"]
         entered, release = threading.Event(), threading.Event()
         original = TrainingTracker.update
-        def update(tracker, value):
+        def update(tracker, value, **kwargs):
             entered.set()
             release.wait(2)
-            return original(tracker, value)
+            return original(tracker, value, **kwargs)
         with patch.object(TrainingTracker, "update", update):
             self.service.receive(("s", 0, snapshot(LOG + "RuntimeError: old failure"), ""))
             try:
@@ -264,6 +264,146 @@ class BackgroundTrainingTest(unittest.TestCase):
         partial = tracker.update(dict(snapshot(), tasks=[], scan_ok=False))
         self.assertEqual(len(partial["cards"]), 40)
         self.assertTrue(all(card["level"] == "error" for card in partial["cards"]))
+
+    def test_dead_log_uses_verified_file_handle_without_reading_until_changed(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from autodl_watcher import remote_probe
+        from autodl_watcher.training_events import parse_progress
+        tracker = TrainingTracker(self.server)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "train.log"
+            data = LOG + "\nRuntimeError: out of memory\n"
+            path.write_bytes(data.encode())
+            with patch.object(os, "getuid", return_value=path.stat().st_uid, create=True), \
+                    patch.object(os, "O_NONBLOCK", getattr(os, "O_NONBLOCK", 0), create=True):
+                sample = snapshot()
+                sample["tasks"][0]["logs"] = [remote_probe.read_log(path)]
+                tracker.update(sample)
+                with patch.object(os, "fdopen", wraps=os.fdopen) as raw_stream:
+                    first = remote_probe.history_task(tracker.previous()[0], set())
+                    raw_stream.assert_called_once()  # 首次退出读取最后的同一份日志。
+                    raw_stream.reset_mock()
+                    tracker.update(dict(sample, tasks=[first]))
+                    wire = remote_probe.history_task(tracker.previous()[0], set())
+                    self.assertTrue(wire["unchanged"])
+                    self.assertNotIn("logs", wire)
+                    raw_stream.assert_not_called()
+                    with patch("autodl_watcher.training_tracker.parse_progress", side_effect=AssertionError("重复解析")):
+                        cached = tracker.update(dict(sample, tasks=[wire]))
+                    self.assertEqual(cached["cards"][0]["level"], "error")
+                    with patch("autodl_watcher.training_tracker.parse_progress", wraps=parse_progress) as parse:
+                        reparsed = TrainingService._parsed(tracker, cached, reparse=True)
+                    self.assertTrue(parse.called)
+                    self.assertIn("out of memory", reparsed.snapshot["cards"][0]["progress"]["error"])
+                    path.write_bytes((data + "later\n").encode())
+                    changed = remote_probe.history_task(tracker.previous()[0], set())
+                    self.assertNotIn("unchanged", changed)
+                    raw_stream.assert_called_once()
+                    cached["cards"][0]["progress"]["error"] = "display mutation"
+                    self.assertIn("out of memory", tracker.known[first["key"]]["progress"]["error"])
+
+    def test_reparse_does_not_restore_evicted_raw_logs_from_the_last_snapshot(self):
+        tracker = TrainingTracker(self.server)
+        sample = snapshot(LOG + "\nRuntimeError: saved OOM", alive=False)
+        sample["tasks"] = [dict(sample["tasks"][0], key=f"run-{i}") for i in range(34)]
+        result = tracker.update(sample)
+        self.assertEqual(sum(bool(task["logs"]) for task in result["tasks"]), 32)
+        reparsed = TrainingService._parsed(tracker, result, reparse=True)
+        self.assertEqual(set(reparsed.tracker.references), {f"run-{i}" for i in range(2, 34)})
+        self.assertEqual(reparsed.tracker.known["run-0"]["details"], "")
+        self.assertIn("saved OOM", reparsed.tracker.known["run-0"]["progress"]["error"])
+
+    def test_rotated_and_denied_history_keeps_original_identity_and_error_without_new_bytes(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from autodl_watcher import remote_probe
+        tracker = TrainingTracker(self.server)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "train.log"
+            path.write_bytes((LOG + "\nRuntimeError: original OOM\n").encode())
+            with patch.object(os, "getuid", return_value=path.stat().st_uid, create=True), \
+                    patch.object(os, "O_NONBLOCK", getattr(os, "O_NONBLOCK", 0), create=True):
+                sample = snapshot()
+                log = remote_probe.read_log(path)
+                sample["tasks"][0]["logs"] = [log]
+                tracker.update(sample)
+                archived = path.with_suffix(".old")
+                path.rename(archived)
+                path.write_text("NEW TASK PRIVATE LOG", encoding="utf-8")
+                for failure in ("轮转", "读取权限"):
+                    if failure == "读取权限":
+                        path.unlink()
+                        archived.rename(path)  # inode、大小、时间都恢复，只在打开时拒绝读取。
+                    original_open = os.open
+                    def checked_open(filename, flags):
+                        self.assertEqual(flags, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOCTTY", 0))
+                        if failure == "读取权限":
+                            raise PermissionError("denied")
+                        return original_open(filename, flags)
+                    with patch.object(os, "open", side_effect=checked_open) as opened, \
+                            patch.object(os, "fdopen", side_effect=AssertionError("不可读的新内容")):
+                        wire = remote_probe.history_task(tracker.previous()[0], set())
+                    opened.assert_called_once()
+                    self.assertNotIn("unchanged", wire)
+                    self.assertIn(failure, wire["logs"][0]["error"])
+                    self.assertNotIn("head", wire["logs"][0])
+                    view = tracker.update(dict(sample, tasks=[wire]))
+                    card = view["cards"][0]
+                    self.assertFalse(card["alive"])
+                    self.assertIn("original OOM", card["progress"]["error"])
+                    self.assertEqual(card["log_identity"], log["identity"])
+                    self.assertIn(failure, card["status"])
+                    self.assertIn(failure, card["details_note"])
+                    self.assertNotIn("NEW TASK PRIVATE LOG", card["details"])
+                    self.assertEqual(tracker.previous()[0]["log_signatures"][0][0], log["identity"])
+                    reparsed = TrainingService._parsed(tracker, view, reparse=True).snapshot["cards"][0]
+                    self.assertIn(failure, reparsed["details_note"])
+                wire = remote_probe.history_task(tracker.previous()[0], set())
+                self.assertTrue(wire["unchanged"])
+                recovered = tracker.update(dict(sample, tasks=[wire]))["cards"][0]
+                self.assertNotIn("details_note", recovered)
+                self.assertIn("original OOM", recovered["progress"]["error"])
+
+    def test_history_fifo_is_opened_nonblocking_and_closed_without_a_content_stream(self):
+        import os
+        import stat
+        from types import SimpleNamespace
+        from autodl_watcher import remote_probe
+        reference = {"key": "old:3:1", "was_alive": False, "log_paths": ["/fixture/pipe"],
+                     "log_signatures": [["1:2", 8, 10]]}
+        with patch.object(os, "O_NONBLOCK", 2048, create=True), patch.object(os, "open", return_value=37) as opened, \
+                patch.object(os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFIFO)), \
+                patch.object(os, "fdopen", side_effect=AssertionError("FIFO must not be read")), patch.object(os, "close") as close:
+            wire = remote_probe.history_task(reference, set())
+        opened.assert_called_once_with("/fixture/pipe", os.O_RDONLY | 2048 | getattr(os, "O_NOCTTY", 0))
+        close.assert_called_once_with(37)
+        self.assertIn("普通文件", wire["logs"][0]["error"])
+        self.assertNotIn("head", wire["logs"][0])
+
+    def test_partial_scan_reparses_missing_dead_log_before_next_unchanged_reply(self):
+        from test_training_rules import LINE, PROFILE
+        rule = {}
+        tracker = TrainingTracker(self.server, lambda task: rule or None)
+        sample = snapshot(LINE + "\nRuntimeError: original failure", alive=False)
+        task = sample["tasks"][0]
+        task["logs"][0].update(identity="dev:inode", modified_ns=1)
+        initial = tracker.update(sample)
+        self.assertEqual(initial["cards"][0]["rule_status"], "默认监控")
+        partial = tracker.update(dict(sample, tasks=[], scan_ok=False))
+        rule.update(profile=PROFILE, log_path=task["logs"][0]["path"])
+        revised = TrainingService._parsed(tracker, partial, reparse=True)
+        self.assertEqual(revised.snapshot["tasks"], [])
+        self.assertFalse(revised.snapshot["scan_ok"])
+        self.assertIn("solver专用", revised.snapshot["cards"][0]["rule_status"])
+        wire = dict(task, unchanged=True)
+        del wire["logs"]
+        final = revised.tracker.update(dict(sample, tasks=[wire]))["cards"][0]
+        self.assertIn("solver专用", final["rule_status"])
+        self.assertEqual(final["progress"]["step"], 40)
+        self.assertIn("original failure", final["progress"]["error"])
 
     def test_fork_preserves_failure_when_log_rolls_without_sharing_mutable_history(self):
         tracker = TrainingTracker(self.server)

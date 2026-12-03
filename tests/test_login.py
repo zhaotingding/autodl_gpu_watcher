@@ -117,7 +117,7 @@ class LoginWorkflowV051Test(unittest.TestCase):
             self.assertTrue(messages)
             self.assertTrue(all(line.startswith("WATCHER_SESSION ") for line in messages))
             clean_profile = browser_profile.parent / "native_login_profile"
-            launch.assert_called_once_with(edge_path, clean_profile, config.platform.page_url)
+            launch.assert_called_once_with(edge_path, clean_profile, config.platform.page_url, proxy_bypass_list="")
             sync.assert_called_once_with(clean_profile, browser_profile)
             self.assertEqual([call.args[0] for call in terminate.call_args_list],
                              [browser_profile, clean_profile])  # 强制清理只发生在登录前，确认后不再杀源浏览器。
@@ -153,6 +153,16 @@ class LoginWorkflowV051Test(unittest.TestCase):
 
 
 class LoginProfileHandoffTest(unittest.TestCase):
+    def test_absent_edge_skips_powershell_while_failed_process_snapshot_falls_back(self):
+        from autodl_watcher import login
+        with patch.object(login.os, "name", "nt"), patch.object(login, "_powershell_executable", return_value="powershell.exe"), \
+                patch.object(login, "process_name_present", side_effect=[False, OSError("snapshot failed")]), \
+                patch.object(login.subprocess, "run") as query:
+            query.return_value.returncode, query.return_value.stdout = 0, b"matched"
+            self.assertEqual(login.edge_process_command_lines(Path("fixture")), [])
+            query.assert_not_called()
+            self.assertEqual(login.edge_process_command_lines(Path("fixture")), ["matched"])
+
     def test_closed_profiles_skip_duplicate_queries_and_failed_copy_preserves_old_login(self):
         from autodl_watcher.login import sync_login_profile_to_browser
         with tempfile.TemporaryDirectory() as directory:
@@ -201,7 +211,7 @@ class LoginProfileHandoffTest(unittest.TestCase):
 
     def test_process_query_failure_cannot_claim_profile_has_exited(self):
         from autodl_watcher.login import LocalStartupError, edge_process_command_lines
-        with patch("autodl_watcher.login.os.name", "nt"), \
+        with patch("autodl_watcher.login.os.name", "nt"), patch("autodl_watcher.login.process_name_present", return_value=True), \
              patch("autodl_watcher.login._powershell_executable", return_value="powershell.exe"), \
              patch("autodl_watcher.login.subprocess.run") as run:
             run.return_value.returncode = 1
@@ -211,7 +221,7 @@ class LoginProfileHandoffTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows专用窗口正常关闭")
     def test_normal_close_uses_owned_profile_without_force_or_public_browser(self):
         from autodl_watcher.login import close_profile_edge_windows
-        with patch("autodl_watcher.login.subprocess.run") as run:
+        with patch("autodl_watcher.login.process_name_present", return_value=True), patch("autodl_watcher.login.subprocess.run") as run:
             run.return_value.returncode = 0
             close_profile_edge_windows(Path("watcher-login-only"))
         command = run.call_args.args[0]
@@ -331,6 +341,11 @@ class LoginSessionVerificationTest(unittest.TestCase):
 
 
 class PowerShellPathTest(unittest.TestCase):
+    def setUp(self):
+        presence = patch("autodl_watcher.login.process_name_present", return_value=True)
+        presence.start()
+        self.addCleanup(presence.stop)
+
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell 进程测试")
     def test_profile_helpers_work_without_powershell_on_path(self):
         from autodl_watcher.login import edge_process_command_lines, terminate_profile_edge_processes
@@ -386,6 +401,11 @@ class PowerShellPathTest(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell 编码边界")
 class PowerShellEncodingTest(unittest.TestCase):
+    def setUp(self):
+        presence = patch("autodl_watcher.login.process_name_present", return_value=True)
+        presence.start()
+        self.addCleanup(presence.stop)
+
     def test_unicode_profile_and_diagnostics_round_trip_without_reader_thread_crash(self):
         import threading
         from autodl_watcher import login

@@ -4,6 +4,7 @@ from datetime import datetime
 import time
 
 from .collectors.platform import PlatformAuthenticationError, PlatformTransientError
+from .session import write_worker_line
 from .monitor_state import (_INSTANCE_UUID, _advance_absence_confirmation, _fresh_gpu_indices,
                             _instance_bindings_from_cell, _occupancy_display_name,
                             _owned_instances_from_records)
@@ -38,7 +39,7 @@ class OccupancyObserver:
                 or self.occupancy_identity_unresolved
                 or (owned_or_unknown and not account_clear))
 
-    def collect(self, platform_host, selected_gpu_samples, selected_account_clear, stop_requested):
+    def collect(self, platform_host, selected_gpu_samples, selected_account_clear, stop_requested, *, read_instances=None):
         """返回 (入口摘要, 本轮本人有卡证据)，停止则返回 None 并丢弃不完整轮次。"""
         fresh_occupancy_positive = False  # 当前轮弹窗若直接看到本人有卡，优先于实例列表的相反结果。
         occupancy_summary = "无可核验入口"
@@ -85,7 +86,7 @@ class OccupancyObserver:
             if unknown_rows:  # 六列括号名不是身份证据，仍查询完整账号 UUID 列表。
                 account_ids: set[str] = set()
                 try:
-                    account_rows = self.collector.get_account_instances()
+                    account_rows = (read_instances or self.collector.get_account_instances)()
                     if not isinstance(account_rows, list):
                         raise PlatformTransientError("账号实例列表不完整")
                     for row in account_rows:
@@ -170,7 +171,7 @@ class OccupancyObserver:
                                 f"已清除alerted={rearmed_gpu_count} | "
                                 f"自动开机={'重新武装' if self.auto_start_enabled else '已关闭（仅监控）'}"
                             )
-                            print(rearm_line, flush=True)
+                            write_worker_line(rearm_line)
                         elif not previous_known and not pending_still_valid:
                             self.evaluator.rearm_host(self.selected_host)
 

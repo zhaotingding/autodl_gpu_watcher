@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Iterable
 
+from .session import write_worker_line
 from .collectors import (
     PlatformAuthenticationError,
     PlatformBrowserCollector,
@@ -438,7 +439,7 @@ class AutoStartCoordinator:  # 自动开机协调器。
                 if str(response.get("code", "")) != "Success":
                     return result("shutdown_failed", f"{name} 无卡关机被拒绝：{response.get('msg', '')}；不重复关机。")
                 sent += 1
-                print(f"已受理关机：{name} · 实例 {uuid}", flush=True)
+                write_worker_line(f"已受理关机：{name} · 实例 {uuid}")
             if sent:
                 return result("shutdown_requested", f"已请求关闭 {sent} 个其它入口的无卡实例，等待全部关机后启动原目标。")
             if any(by_uuid[uuid]["status"] != "shutdown" for uuid in self._released_no_gpu):

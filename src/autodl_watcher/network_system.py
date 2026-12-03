@@ -111,7 +111,7 @@ def _creation_time(kernel, pid):
         kernel.CloseHandle(handle)  # 每次成功打开的进程句柄均有对应释放。
 
 
-def _processes(kernel):
+def _process_entries(kernel):
     handle = kernel.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS 只枚举进程元数据。
     if handle == ctypes.c_void_p(-1).value or handle is None:
         raise OSError(ctypes.get_last_error(), "CreateToolhelp32Snapshot 失败")
@@ -122,8 +122,7 @@ def _processes(kernel):
             raise OSError(ctypes.get_last_error(), "Process32FirstW 失败")
         result = []
         while True:
-            result.append(ProcessInfo(entry.pid, entry.parent_pid, entry.name,
-                                      _creation_time(kernel, entry.pid)))
+            result.append((entry.pid, entry.parent_pid, entry.name))
             if not kernel.Process32NextW(handle, ctypes.byref(entry)):
                 error = ctypes.get_last_error()
                 if error != _NO_MORE_FILES:
@@ -131,6 +130,30 @@ def _processes(kernel):
                 return tuple(result)
     finally:
         kernel.CloseHandle(handle)
+
+
+def process_name_present(name):
+    """仅查 Toolhelp 进程名，用于决定是否需要进一步核对 Edge 的资料目录。"""
+    kernel, _ = _libraries()
+    wanted = name.casefold()
+    return any(entry[2].casefold() == wanted for entry in _process_entries(kernel))
+
+
+def _processes(kernel, root_pid=None, owned_pids=()):
+    entries = _process_entries(kernel)
+    children = {}
+    for pid, parent, _ in entries:
+        children.setdefault(parent, []).append(pid)
+    # 先用免句柄元数据筛出候选；父进程已退出的既有成员仍须核对创建时间以防 PID 复用。
+    candidates = set(owned_pids) | {os.getpid() if root_pid is None else root_pid}
+    queue = list(candidates)
+    while queue:
+        for child in children.get(queue.pop(), ()):
+            if child not in candidates:
+                candidates.add(child)
+                queue.append(child)
+    return tuple(ProcessInfo(pid, parent, name, _creation_time(kernel, pid))
+                 for pid, parent, name in entries if pid in candidates)
 
 
 def _table_rows(data, row_type):
@@ -192,7 +215,7 @@ def _socket_table(function, protocol, family):
     raise OSError(_INSUFFICIENT_BUFFER, "系统连接表连续变化，本次快照未完成")
 
 
-def read_system_snapshot() -> SystemSnapshot:
+def read_system_snapshot(root_pid=None, owned_pids=()) -> SystemSnapshot:
     captured_at = time.time()  # 必须早于表读取，供上层排除采样期间 PID 被新进程复用的歧义。
     if os.name != "nt":
         return SystemSnapshot((), (), ("系统采集：当前仅支持 Windows 本机连接表",), captured_at)
@@ -208,8 +231,9 @@ def read_system_snapshot() -> SystemSnapshot:
             except (OSError, ValueError) as exc:
                 errors.append(f"{protocol}/{version}：{exc}")  # 某张表不可读时，不拿空列表冒充零连接。
     try:
-        processes = _processes(kernel)  # 后读进程身份，减少旧连接 PID 被新进程复用而误归属的窗口。
-        current = next((item for item in processes if item.pid == os.getpid()), None)
+        root_pid = os.getpid() if root_pid is None else root_pid
+        processes = _processes(kernel, root_pid, owned_pids)
+        current = next((item for item in processes if item.pid == root_pid), None)
         if current is None or current.created_at <= 0:
             errors.append("进程身份：当前进程启动时间不可读，无法完整确认本实例归属")
     except OSError as exc:

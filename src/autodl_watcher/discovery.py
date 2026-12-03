@@ -16,6 +16,7 @@ def discovery_rows(config, hosts, instances):  # 只有账号真实实例UUID与
         for name, idle, total in host.source_slots:
             existing = [item for item in (instances or []) if item.get("machine_name") == name]
             target = targets.get(name)
+            can_start = False
             if instances is None:
                 label = "未核验"
             elif not existing:
@@ -25,8 +26,9 @@ def discovery_rows(config, hosts, instances):  # 只有账号真实实例UUID与
             elif not any(item.get("instance_uuid") == target.instance_uuid for item in existing):
                 label = "实例已变更"
             else:
+                can_start = True
                 label = "可开机"
-            rows.append((name, f"{idle}/{total}", label))
+            rows.append((name, f"{idle}/{total}", label, can_start))
     return rows
 
 
@@ -34,9 +36,9 @@ def _publish_gpu(config, hosts, revoked):
     from .collectors import TelemetryApiCollector
     from .collectors.telemetry import TelemetryUnavailable
     stale = config.monitor.stale_after_seconds
-    def report(samples, error="", notice=""):
+    def report(samples, error="", notice="", error_kind=""):
         if not revoked.is_set():
-            emit_gpu_samples(samples, hosts, stale, error)
+            emit_gpu_samples(samples, hosts, stale, error, error_kind=error_kind)
             if notice:
                 write_worker_line(notice)
 
@@ -50,7 +52,7 @@ def _publish_gpu(config, hosts, revoked):
         telemetry = TelemetryApiCollector(config.telemetry)
         report(telemetry.collect())
     except TelemetryUnavailable as exc:
-        report([], str(exc), "WATCHER_STATUS " + str(exc))
+        report([], str(exc), "WATCHER_STATUS " + str(exc), exc.error_kind)
     except Exception:
         report([], "GPU 数据采集失败；可重试刷新", "GPU 数据采集失败，平台登录会话已核验有效。")
     finally:
@@ -70,7 +72,7 @@ def _publish_account(config, collector, hosts):
         write_worker_line("容器实例查询失败，自动开机资格未核验；平台仍可只读监控。")
         return
     rows = discovery_rows(config, hosts, instances)
-    if any(row[2] == "可开机" for row in rows):
+    if any(row[3] for row in rows):
         try:
             account = collector.account_reference()
         except PlatformAuthenticationError:
@@ -126,13 +128,13 @@ def discover(root=None, config=None):
         else:
             message = f"服务器刷新失败，无法确认会话，请重试：{exc}"
         emit_session("unknown", message)
-        print(message, flush=True)
+        write_worker_line(message)
         raise SystemExit(1) from None  # 预期刷新错误不显示PyInstaller未处理异常堆栈。
     finally:
         try:
             collector.close()  # 刷新成功与否都释放浏览器上下文，供后续任务使用。
         except Exception as exc:
-            print(f"刷新浏览器清理失败：{exc}", flush=True)
+            write_worker_line(f"刷新浏览器清理失败：{exc}")
 
 
 if __name__ == "__main__":

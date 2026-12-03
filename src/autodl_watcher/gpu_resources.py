@@ -84,8 +84,7 @@ def server_state(entry, snapshot, stale_after, now=None, rows=None):
     if snapshot.get("error"):
         if rows:
             return "采集失败 · 保留上次数据"
-        error = snapshot["error"]
-        return "需配置认证" if "认证" in error or "401" in error else "采集不可用"
+        return "需配置认证" if snapshot.get("error_kind") == "authentication" else "采集不可用"
     if snapshot.get("refreshing"):
         return "采集中 · 上次数据" if rows else "采集中"
     if not rows:
@@ -136,4 +135,4 @@ def platform_overview(hosts, snapshot, stale_after, entry="", gpu_index=None, pa
                          rows=[row for row in cards if row["gpu_index"] in selected]))
     return {"entries": [host["entry"] for host in hosts], "indices": sorted(indices), "hosts": rows,
             "gpu_count": gpu_count, "available": available, "page": page, "pages": pages, "matched": len(matches),
-            "telemetry": {k: snapshot.get(k) for k in ("error", "collected_at", "refreshing", "poll_seconds")}}
+            "telemetry": {k: snapshot.get(k) for k in ("error", "error_kind", "collected_at", "refreshing", "poll_seconds")}}

@@ -29,22 +29,6 @@ class GpuSample:  # Telemetry API 回报的一张物理 GPU 的实时快照（�
     memory_total_mb: int      # 总显存（MB）
     observed_at: datetime     # 采样时间
 
-    @property
-    def memory_used_ratio(self) -> float:  # 已用显存占比。
-        if self.memory_total_mb <= 0:
-            return 1.0
-        return self.memory_used_mb / self.memory_total_mb
-
-    @property
-    def memory_free_mb(self) -> int:  # 当前可用显存（MB）。
-        return max(0, self.memory_total_mb - self.memory_used_mb)  # 对异常负差值按零处理，不能凭空得到可用容量。
-
-    @property
-    def memory_free_ratio(self) -> float:  # 当前可用显存占比。
-        if self.memory_total_mb <= 0:
-            return 0.0
-        return self.memory_free_mb / self.memory_total_mb
-
 
 @dataclass(frozen=True, slots=True)
 class ConfirmedGpu:  # 经 evaluator 确认已连续满足容量条件的 GPU。

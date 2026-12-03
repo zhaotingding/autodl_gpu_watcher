@@ -125,7 +125,7 @@ class GuiOptionsTest(unittest.TestCase):
             platform.return_value.get_account_instances.side_effect = instances
             discover()
             self.assertEqual(milestones, [(True, True, True)])
-            self.assertIn('["entry", "1/2", "无实例"]', output.getvalue())
+            self.assertIn('["entry", "1/2", "无实例", false]', output.getvalue())
 
     def test_discover_without_telemetry_preserves_platform_hosts_and_valid_session(self):
         from autodl_watcher.models import PlatformHost

@@ -106,7 +106,7 @@ class DesktopBackendTest(unittest.TestCase):
     def test_restored_live_option_requires_this_account_target_and_action(self):
         entry = "autodl-203-1"
         self.backend.preferences.update(live=True, entry=entry, user="本人")
-        self.backend.hosts = [{"entry": entry, "eligibility": "可开机"}]
+        self.backend.hosts = [{"entry": entry, "eligibility": "可开机", "can_start": True}]
         self.backend.power_account = {"tenant_uuid": "org", "user_uuid": "one"}
         plan = self.backend.dispatch("monitor.plan", {"entry": entry})
         with patch.object(self.backend, "_launch") as launch:
@@ -183,8 +183,11 @@ class DesktopBackendTest(unittest.TestCase):
 
     def test_worker_protocol_preserves_last_good_gpu_data_and_bounded_realtime_output(self):
         self.backend.accept_line(HOSTS_PREFIX + json.dumps([["autodl-203-1", "0/2", "可开机"]]))
+        self.assertFalse(self.backend.hosts[0]["can_start"])  # 旧三列仍能展示，无布尔证据不能开启电源。
+        self.backend.accept_line(HOSTS_PREFIX + json.dumps([["autodl-203-1", "0/2", "已验证的目标", True]]))
         self.backend.accept_line(HOSTS_PREFIX + json.dumps([["autodl-203-1", "1/2", None]]))
-        self.assertEqual(self.backend.hosts[0]["eligibility"], "可开机")
+        self.assertEqual(self.backend.hosts[0]["eligibility"], "已验证的目标")
+        self.assertTrue(self.backend.hosts[0]["can_start"])
         self.backend.accept_line(SESSION_PREFIX + json.dumps({"status": "valid", "message": "已核验", "checked_at": "now"}))
         good = {"samples": [{"host": "gpu-203", "gpu_index": 0}], "collected_at": "old-time"}
         self.backend.accept_line(GPU_PREFIX + json.dumps(good))

@@ -144,7 +144,7 @@ class MonitorLoopTest(unittest.TestCase):
     def _provide_account_snapshot(platform, target):  # 旧转换用例也提供真实接口现在必需的完整个人实例列表。
         query = platform.get_instance_state.side_effect
         snapshot = {}
-        def state(*args):
+        def state(*args, **_context):
             result = query(*args)
             snapshot.update(result)
             return result
@@ -174,7 +174,7 @@ class MonitorLoopTest(unittest.TestCase):
              "status": "running", "start_mode": "non_gpu"},
             {"instance_uuid": "3333333333-33333333", "machine_name": "autodl-202-2",
              "status": "running", "start_mode": "gpu"}]
-        def state(uuid, name):
+        def state(uuid, name, **_context):
             row = next(item for item in rows if item["instance_uuid"] == uuid and item["machine_name"] == name)
             return dict(row, host_account_gpu_clear=row["status"] == "shutdown" or row["start_mode"] == "non_gpu")
         def power(path, payload):
@@ -266,7 +266,7 @@ class MonitorLoopTest(unittest.TestCase):
             with self.subTest(conversion=conversion):
                 phase = {"off": False}
 
-                def instance_state(*_args):
+                def instance_state(*_args, **_context):
                     return {"status": "running" if conversion and not phase["off"] else "shutdown",
                             "start_mode": "non_gpu", "host_account_gpu_clear": True}
 
@@ -336,7 +336,7 @@ class MonitorLoopTest(unittest.TestCase):
                             (("autodl-203-1", 1, 2), ("autodl-203-2", 1, 2)))
         phase = {"off": False, "on": False, "reads_after_off": 0}
 
-        def instance_state(*_args):
+        def instance_state(*_args, **_context):
             if phase["on"]:
                 return {"status": "running", "start_mode": "gpu", "host_account_gpu_clear": False}
             if phase["off"]:
@@ -425,7 +425,7 @@ class MonitorLoopTest(unittest.TestCase):
                                         user=config.occupancy.self_user), rows[1]]
                     return self._one_free_gpu(machine_name) if machine_name == first.machine_name else []
 
-                def instance_state(*_args):
+                def instance_state(*_args, **_context):
                     phase["state_reads"] += 1
                     if phase["on"]:
                         return {"status": "running", "start_mode": "gpu",
@@ -526,7 +526,7 @@ class MonitorLoopTest(unittest.TestCase):
             phase["telemetry_reads"] += 1
             return [GpuSample("gpu-203", 0, "Tesla V100", 0, 0, 32000, datetime.now())]
 
-        def instance_state(*_args):
+        def instance_state(*_args, **_context):
             if phase["on"]:
                 return {"status": "running", "start_mode": "gpu",
                         "host_account_gpu_clear": False}
@@ -622,8 +622,9 @@ class MonitorLoopTest(unittest.TestCase):
                 platform.return_value.get_account_instances.return_value = [
                     {"instance_uuid": first.instance_uuid, "machine_name": first.machine_name,
                      "status": "running", "start_mode": "gpu"}]
-                platform.return_value.get_instance_state.return_value = {
-                    "status": "running", "start_mode": "gpu", "host_account_gpu_clear": False}
+                from autodl_watcher.collectors.platform import PlatformBrowserCollector as RealCollector
+                platform.return_value.get_instance_state.side_effect = (
+                    lambda uuid, name, **kwargs: RealCollector.get_instance_state(platform.return_value, uuid, name, **kwargs))
                 telemetry.return_value.collect.return_value = [
                     GpuSample("gpu-203", 0, "Tesla V100", 0, 0, 32000, datetime.now())]
                 main(["--config", str(Path(__file__).parent / "fixtures/monitor.yaml"), "--host", "203", "--entry", "1",

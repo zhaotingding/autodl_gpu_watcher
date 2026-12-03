@@ -98,7 +98,7 @@ class GpuResourceDisplayTest(unittest.TestCase):
     def test_no_gpu_rows_do_not_invent_zero_percent_and_auth_reason_is_clear(self):
         self.assertEqual(resource_rows(ENTRY, snapshot(samples=[]), 90, NOW), [])
         self.assertEqual(server_state(ENTRY, snapshot(samples=[]), 90, NOW), "等待采样")
-        self.assertEqual(server_state(ENTRY, snapshot(samples=[], error="HTTP 401认证未通过"), 90, NOW), "需配置认证")
+        self.assertEqual(server_state(ENTRY, dict(snapshot(samples=[], error="访问被拒绝"), error_kind="authentication"), 90, NOW), "需配置认证")
 
     def test_timezone_aware_source_times_are_compared_as_actual_instants(self):
         local = NOW.astimezone()

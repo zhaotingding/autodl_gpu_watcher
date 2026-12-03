@@ -22,6 +22,15 @@ PROFILE={'name':'solver专用','rules':[{'format':'json','contains':'ITER ', 'ph
 
 
 class RuleEngineTest(unittest.TestCase):
+    def test_each_json_line_is_decoded_once_for_all_rules_and_text_templates_are_reused(self):
+        from autodl_watcher import training_rules
+        profile = {"rules": [{"format": "json", "where": {"stage": i}} for i in range(8)]}
+        with patch.object(training_rules, "dictionary", wraps=training_rules.dictionary) as decode:
+            self.assertEqual(training_rules.parse_rules(profile, '{"stage":9}\n{bad}', 10), [])
+            self.assertEqual(decode.call_count, 2)  # 无效 JSON 的 None 结果也复用。
+        self.assertIs(training_rules.template_pattern("step={step:number}"),
+                      training_rules.template_pattern("step={step:number}"))
+
     def test_future_values_and_new_metrics_are_extracted_not_frozen(self):
         profile=validate_profile(PROFILE,LINE,10)
         updated='ITER {"pid":10,"round":3,"count":80,"stats":{"Dice":0.9,"PSNR":34,"new_metric":0.5}}'

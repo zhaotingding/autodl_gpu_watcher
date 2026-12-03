@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from functools import lru_cache
 from .training_events import (ANSI_ESCAPE, METADATA, NUMBER, TIMESTAMP, dictionary,
                               flat_metrics, generic_event, structured_event)
 from .yaml_settings import read_settings, settings_path, settings_source, write_settings
@@ -19,6 +20,7 @@ class EmptyRulesError(RuleError):
     pass
 
 
+@lru_cache(maxsize=64)
 def template_pattern(template):
     parts, offset, names = [], 0, set()
     for match in re.finditer(r"\{([A-Za-z_]\w*):(number|word|json)\}", template):
@@ -47,12 +49,17 @@ def field(values, path):
     return value
 
 
-def extract(rule, line, pid=None):
+_NOT_PARSED = object()
+
+
+def extract(rule, line, pid=None, *, raw=_NOT_PARSED):
     if rule.get("contains") and rule["contains"] not in line:
         return None
     if rule["format"] == "json":
-        start = line.find("{")
-        values = dictionary(line[start:]) if start >= 0 else None
+        if raw is _NOT_PARSED:
+            start = line.find("{")
+            raw = dictionary(line[start:]) if start >= 0 else None
+        values = raw
     else:
         match = template_pattern(rule["template"]).search(line)
         values = match.groupdict() if match else None
@@ -170,7 +177,7 @@ def local_profile(source, pid=None):
         if "steps_per_arm" in values:  # 已有P03协议从0开始。
             rule["fields"]["step"] = "steps_per_arm"
             rule["epoch_offset"] = 1
-        if extract(rule, line, pid) and not any({k: v for k, v in old.items() if k != "example"} ==
+        if extract(rule, line, pid, raw=values) and not any({k: v for k, v in old.items() if k != "example"} ==
                                                {k: v for k, v in rule.items() if k != "example"} for old in rules):
             rules.append(rule)
             if len(rules) == 8:
@@ -190,7 +197,7 @@ def parse_rules(profile, text, pid, *, with_lines=False):
         if raw and "pid" in raw:
             context_pid = raw["pid"]
         for rule in profile["rules"]:
-            event = extract(rule, line, pid)
+            event = extract(rule, line, pid, raw=raw)
             if event:
                 if "pid" in event:
                     context_pid = event["pid"]

@@ -67,17 +67,25 @@ def effective_endpoint(fallback, root):
         return fallback  # 保留 GUI 原有的坏偏好降级能力；发请求时另行严格检查认证。
 
 
-def request_auth(endpoint, root=None):
+def site_policy(endpoint, root, previous=None):
     if root is None:
-        return None  # 无资料根的独立采集器不隐式读取维护者的个人凭据。
+        return None
     try:
         saved = settings(endpoint, root)
     except (OSError, ValueError, TypeError):
         raise TelemetryAuthError("GPU 采集站个人设置读取失败，请检查 preferences.yaml") from None
-    if not saved["password_auth"]:
+    if not endpoint or not saved["endpoint"]:
         return None
-    if origin(saved["endpoint"]) != origin(endpoint):
-        return None  # 个人密码不能附到其他来源的请求。
+    source = origin(endpoint)
+    if origin(saved["endpoint"]) == source:
+        return saved
+    # 仅本采集器已绑定的旧站点可沿用自己的方式与用户名。密码始终按本次目的 origin 读取。
+    return previous if previous and origin(previous["endpoint"]) == source else None
+
+
+def credentials_for(endpoint, policy):
+    if not policy or not policy["password_auth"] or origin(policy["endpoint"]) != origin(endpoint):
+        return None
     if urlsplit(endpoint).scheme != "https":
         raise TelemetryAuthError("站点密码认证需要 HTTPS 地址")
     try:
@@ -86,7 +94,11 @@ def request_auth(endpoint, root=None):
         raise TelemetryAuthError("无法读取 GPU 采集站密码，请在当前 Windows 用户下重新保存") from None
     if not password:
         raise TelemetryAuthError("尚未保存 GPU 采集站密码，请在全局设置中填写")
-    return SiteAuthentication(saved["auth_mode"], saved["username"], password)
+    return SiteAuthentication(policy["auth_mode"], policy["username"], password)
+
+
+def request_auth(endpoint, root=None):
+    return credentials_for(endpoint, site_policy(endpoint, root))
 
 
 def save_settings(endpoint, username, enabled, password, root, auth_mode=None):

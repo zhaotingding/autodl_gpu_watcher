@@ -8,7 +8,8 @@ import time
 from pathlib import Path
 
 from .config import AppConfig, load_config
-from .session import emit_session
+from .network_system import process_name_present
+from .session import emit_session, write_worker_line
 
 
 _AUTOMATION_FLAGS = ("--no-sandbox", "--remote-debugging-pipe", "--headless")
@@ -92,6 +93,11 @@ def _powershell_executable() -> str:  # 使用系统绝对路径，GUI继承精�
 def _profile_processes(user_data_dir: Path, *, kill=False, close_windows=False) -> list[str]:
     if os.name != "nt":
         return []
+    try:
+        if not process_name_present("msedge.exe"):
+            return []
+    except (OSError, AttributeError):
+        pass  # 快照不可用时仍经原有 CIM 精确核验，不能当成浏览器已退出。
     completed = subprocess.run(
         [
             _powershell_executable(),
@@ -141,7 +147,7 @@ def wait_for_profile_edge_exit(
     while time.monotonic() < deadline:
         if not edge_process_command_lines(user_data_dir):
             return True
-        time.sleep(0.1)
+        time.sleep(0.45)
     return not edge_process_command_lines(user_data_dir)
 
 
@@ -255,31 +261,20 @@ def interactive_login(config: AppConfig | None = None, *, reason: str = "manual"
 
     if reason == "expired":
         _notify_login_required()
-        print("\n检测到 AutoDL 登录会话失效，已自动打开普通 Microsoft Edge。")
+        write_worker_line("\n检测到 AutoDL 登录会话失效，已自动打开普通 Microsoft Edge。")
     else:
-        print("正在打开普通 Microsoft Edge 登录窗口。")
+        write_worker_line("正在打开普通 Microsoft Edge 登录窗口。")
 
-    print("该窗口使用独立 native_login_profile，不带 Playwright 的 --no-sandbox / headless 参数。")
-    print("完成 AutoDL 登录并确认能看到“所有主机”后，点击程序的“完成登录并关闭窗口”。")
-    print("终端模式按 Enter 继续；程序会正常关闭专用登录窗口并等待保存，验证码仍需手动完成。")
+    write_worker_line("该窗口使用独立 native_login_profile，不带 Playwright 的 --no-sandbox / headless 参数。")
+    write_worker_line("完成 AutoDL 登录并确认能看到“所有主机”后，点击程序的“完成登录并关闭窗口”。")
+    write_worker_line("终端模式按 Enter 继续；程序会正常关闭专用登录窗口并等待保存，验证码仍需手动完成。")
 
     bypass = (
         config.platform.proxy_bypass_list
         if getattr(config.platform, "autodl_direct", False)
         else ""
     )
-    if bypass:
-        if bypass:
-            launch_native_edge(
-                edge_path,
-                clean_profile,
-                config.platform.page_url,
-                proxy_bypass_list=bypass,
-            )
-        else:
-            launch_native_edge(edge_path, clean_profile, config.platform.page_url)
-    else:
-        launch_native_edge(edge_path, clean_profile, config.platform.page_url)
+    launch_native_edge(edge_path, clean_profile, config.platform.page_url, proxy_bypass_list=bypass)
     time.sleep(1.5)
 
     if automation_flags_present(clean_profile):
@@ -291,11 +286,11 @@ def interactive_login(config: AppConfig | None = None, *, reason: str = "manual"
             raise RuntimeError( "普通 Edge 仍检测到自动化启动参数。为避免验证码继续失败，已主动停止登录。" )
 
     # 桌面送入的换行不会回显。先结束提示行，确保后续协议消息独占一行。
-    print("登录完成后按 Enter，或点击“完成登录并关闭窗口”。", flush=True)
+    write_worker_line("登录完成后按 Enter，或点击“完成登录并关闭窗口”。")
     input()
     emit_session("checking", "正在正常关闭登录 Edge，等待保存登录资料")  # 与认证失败区分，避免仍显示上一次过期结果。
     sync_login_profile_to_browser(clean_profile, browser_profile)
-    print("登录资料已同步，实际会话状态仍待接口核验。")
+    write_worker_line("登录资料已同步，实际会话状态仍待接口核验。")
     emit_session("checking", "登录资料已同步，等待实际接口核验")
 
 

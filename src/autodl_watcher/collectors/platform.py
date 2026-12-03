@@ -589,10 +589,11 @@ class PlatformBrowserCollector:  # AutoDL 平台数据采集器 — 通过 Playw
             page_index += 1
         return all_rows
 
-    def get_instance_state(self, instance_uuid: str, machine_name: str) -> dict[str, Any]:  # 双重匹配实例，并核对同主机账号有卡占用。
+    def get_instance_state(self, instance_uuid: str, machine_name: str, *, read_instances=None) -> dict[str, Any]:
         if not instance_uuid.strip() or not _MACHINE_PATTERN.fullmatch(machine_name.strip()):
             raise ValueError("instance_uuid 或 machine_name 格式无效")
-        all_rows = self.get_account_instances()
+        # 普通采样可传入本轮的只读查询；电源操作单独调用时仍重查当前账号的完整列表。
+        all_rows = (read_instances or self.get_account_instances)()
         matches = [row for row in all_rows if row["instance_uuid"] == instance_uuid]
         if len(matches) != 1:
             raise InstanceIdentityError("实例列表中目标 UUID 缺失或重复")
