@@ -909,6 +909,10 @@ tr.server-row td{
 .network-table{
   max-height:460px
 }
+.network-table th button{padding:2px 0;border:0;background:transparent;color:inherit;font:inherit}
+.network-table th[aria-sort="ascending"] button::after{content:" ▲"}
+.network-table th[aria-sort="descending"] button::after{content:" ▼"}
+.network-table .stale td{color:var(--muted)}
 .network-table td.service{
   max-width:340px;
   overflow:hidden;

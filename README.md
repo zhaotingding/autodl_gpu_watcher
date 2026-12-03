@@ -81,7 +81,7 @@ conda run -n auto-gpu --no-capture-output python -s -m pip check
 conda run -n auto-gpu --no-capture-output python -s -m autodl_watcher
 ```
 
-日常源码启动只需最后一行，或双击专用的 `AutoDLWatcher.exe`。源码更新后继续使用已有环境；依赖变化时才重新安装。
+日常源码启动只需最后一行，已有或自行构建轻量启动器时也可以双击 `AutoDLWatcher.exe`。源码更新后继续使用已有环境；依赖变化时才重新安装。
 需要指定环境所在磁盘、核对解释器和模块路径，或暂存构建启动器时，见[开发与协作](docs/开发与协作.md)。
 
 ## 常见问题

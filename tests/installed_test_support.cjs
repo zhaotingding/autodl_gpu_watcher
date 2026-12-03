@@ -96,7 +96,9 @@ async function openInstalled(executable, profile, extra = []) {
     if (/^(CONDA_|PYTHON|AUTODL_|ELECTRON_RUN_AS_NODE|VIRTUAL_ENV)/i.test(key)) delete env[key]
   }
   for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key]
-  env.Path = [path.join(env.SystemRoot, 'System32'), env.SystemRoot].join(path.delimiter)
+  // 通过 Python/Conda 启动 Node 时环境键可能全部大写；process.env 在 Windows 上按大小写无关读取。
+  const systemRoot = process.env.SystemRoot
+  env.Path = [path.join(systemRoot, 'System32'), systemRoot].join(path.delimiter)
   const portFile = path.join(profile, '.ui', 'electron', 'DevToolsActivePort')
   await fs.rm(portFile, { force: true })
   const child = spawn(executable, ['--autodl-data-root', profile, '--remote-debugging-address=127.0.0.1',

@@ -94,6 +94,11 @@ class TrainingService:
         state = self.states.get(server_id)
         return bool(state and self._closing(state))
 
+    def require_idle(self, server_id):
+        state = self.states[server_id]
+        if state["active"] or state["busy"] or state["close_thread"] is not None or state["health_connection"] is not None:
+            raise ValueError("请先停止此服务器监控，等待采集、检查和连接收尾结束后再删除")
+
     def register(self, server):
         state = self.states.get(server.id)
         if state and state["server"].internet_url != server.internet_url and replace(

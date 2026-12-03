@@ -6,6 +6,7 @@ const state = {
   snapshot: null,
   page: "platform",
   settingsTab: "monitor",
+  settingsLoaded: "",
   editingServer: null,
   temporaryServers: new Set(),
   showHistory: new Set(),
@@ -13,6 +14,9 @@ const state = {
   networkFilter: "",
   networkView: "current",
   networkAutomatic: true,
+  networkSort: null,
+  networkDescending: false,
+  networkError: "",
   refreshing: false,
   refreshQueued: false,
   viewGeneration: 0,
@@ -364,14 +368,12 @@ function trainingHealth(server) {
     return `<div class="health-item"><div class="inline-status ${level}" data-health="${key}"><span class="signal" aria-hidden="true"></span><strong>${name}</strong><span>${label}</span>
       <span class="subtle health-target" title="${address}">${address}</span></div></div>`;
   }).join("");
-  return `<section class="training-health" aria-label="服务器连通性">
-    <div class="health-heading"><h2>服务器连通性</h2><div class="actions-group">
+  return `<div class="health-heading"><h2>服务器连通性</h2><div class="actions-group">
       ${button("training-check-health", "立即检查", server.status?.busy || server.status?.closing ? "disabled" : "")}
       ${button("training-health-report", "失败报告", health.failure ? "" : "disabled")}
     </div></div>
     <div class="health-items" role="status">${lamps}</div>
-    ${last ? `<p class="subtle health-time" title="${escapeHtml(dateTime(last.checked_at))}">上次检查 ${escapeHtml(clock(last.checked_at))}</p>` : ""}
-  </section>`;
+    ${last ? `<p class="subtle health-time" title="${escapeHtml(dateTime(last.checked_at))}">上次检查 ${escapeHtml(clock(last.checked_at))}</p>` : ""}`;
 }
 
 function openHealthReport(server) {
@@ -386,32 +388,97 @@ function openHealthReport(server) {
   return openDialog("连通性失败报告", `<pre class="detail-pre wrap-pre">${escapeHtml(lines.join("\n\n"))}</pre>`);
 }
 
-function trainingPage(server) {
+function updateSection(node, html) {
+  if (node.previousMarkup !== html) {
+    node.innerHTML = html;
+    node.previousMarkup = html;
+  }
+}
+
+function renderTraining(server) {
+  const page = $("#page");
+  let overview = $(".training-overview", page);
   const status = server.status || {};
   const snapshot = server.snapshot;
+  if (!overview || overview.dataset.server !== server.id) {
+    // 输入控件、可拖动的 SSH 表格容器和任务区只在打开此服务器时创建。
+    page.innerHTML = `<div class="training-overview" data-server="${escapeHtml(server.id)}"><div><div class="toolbar">
+      ${button("training-start", "开始训练监控", 'class="primary"')}${button("training-stop", "停止")}
+      <label>采样间隔 <input id="training-interval" type="number" min="1" value="${escapeHtml(status.interval || 60)}" aria-label="训练采样间隔"> 秒</label>
+      </div><div id="training-summary"></div></div><section class="training-health" aria-label="服务器连通性"></section>
+      <div class="training-settings">${button("server-settings", "连接设置")}${button("hide-server", "收起页面")}</div></div>
+      <section class="panel"><div class="panel-header"><h2>GPU 与进程</h2><span id="gpu-scope" class="subtle"></span></div><div class="table-scroll training-output" aria-label="SSH监控面板"><table><thead><tr><th>GPU</th><th>整卡显存 / GiB</th><th>利用率</th><th>温度</th><th>用户</th><th>PID</th><th>进程 / GiB</th><th>进程 / 配置</th><th>进程开始</th><th>已运行</th></tr></thead><tbody></tbody></table><div id="training-gpu-empty"></div></div></section>
+      ${button("toggle-history", "", 'class="quiet history-toggle" hidden')}<div class="training-cards"></div>`;
+    overview = $(".training-overview", page);
+  }
+  const key = JSON.stringify([server, state.showHistory.has(server.id)]);
+  if (overview.renderKey === key) return;
+  overview.renderKey = key;
+  $('[data-action="training-start"]', overview).disabled = Boolean(status.active || status.busy || status.closing);
+  $('[data-action="training-stop"]', overview).disabled = !status.active;
+  $('[data-action="hide-server"]', overview).hidden = Boolean(server.pinned);
+  const interval = $("#training-interval");
+  if (document.activeElement !== interval && interval.defaultValue === interval.value) {
+    interval.defaultValue = interval.value = String(status.interval || 60);
+  }
   const cards = snapshot?.cards || [];
-  const visible = cards.filter((card) => !card.history || state.showHistory.has(server.id));
+  const visible = cards.filter(card => !card.history || state.showHistory.has(server.id));
   const history = snapshot?.history_count || 0;
-  const processes = snapshot?.gpu_processes || [];
-  const gpuRows = (snapshot?.gpus || []).flatMap((gpu) => {
-    const gpuProcesses = processes.filter((process) => process.gpu_index === gpu.index);
-    return (gpuProcesses.length ? gpuProcesses : [{}]).map((process) => `<tr><td>${snapshot.container ? "容器" : "GPU"} #${escapeHtml(gpu.index)}</td><td>${number(gpu.memory_used / 1024, 2)} / ${number(gpu.memory_total / 1024, 2)}</td><td>${meter(gpu.util, true)}</td><td>${number(gpu.temperature)}°C</td><td>${escapeHtml(process.user || "—")}</td><td>${escapeHtml(process.pid || "—")}</td><td>${process.memory_used == null ? "—" : number(process.memory_used / 1024, 2)}</td><td>${escapeHtml(process.process || "未读到 GPU 进程")}${process.config ? ` [${escapeHtml(process.config)}]` : ""}</td><td>${dateTime(process.started_at)}</td><td title="截至最近存活采样">${elapsed(process.started_at, snapshot.observed_at)}</td></tr>`);
-  }).join("");
+  const historyButton = $('[data-action="toggle-history"]', page);
+  historyButton.hidden = !history;
+  historyButton.textContent = `${state.showHistory.has(server.id) ? "收起" : "查看"}历史运行（${history}）`;
+
   const warning = snapshot?.error || (status.closing ? "正在回收本程序的 SSH 连接" : !status.active && snapshot ? "采集已停止，显示最近结果" : "");
   const ssh = !status.active ? "SSH 监控已停止" : status.failures ? "SSH 采集失败" :
     status.last_sample_at ? "SSH 最近成功采样 " + clock(status.last_sample_at) : "SSH 等待首次采样";
   const live = cards.filter(card => card.alive && !card.history);
   const known = live.filter(card => card.progress?.phase && card.progress.phase !== "unknown").length;
-  return `<div class="training-overview"><div>
-    <div class="toolbar">${button("training-start", "开始训练监控", `class="primary" ${status.active || status.busy || status.closing ? "disabled" : ""}`)}${button("training-stop", "停止", status.active ? "" : "disabled")}
-    <label>采样间隔 <input id="training-interval" type="number" min="1" value="${escapeHtml(status.interval || 60)}" aria-label="训练采样间隔"> 秒</label></div>
-    <div class="inline-status training-status ${warning ? "warning" : status.active && status.last_sample_at ? "success" : ""}"><span class="signal"></span>${escapeHtml(ssh)}${snapshot?.user ? " · " + escapeHtml(snapshot.user) : ""}<span class="subtle">· 采集 ${status.samples || 0} 次 / 连接尝试 ${status.attempts || 0} 次${status.pending ? " · 新连接下次启动生效" : ""}</span></div>
+  updateSection($("#training-summary"), `<div class="inline-status training-status ${warning ? "warning" : status.active && status.last_sample_at ? "success" : ""}"><span class="signal"></span>${escapeHtml(ssh)}${snapshot?.user ? " · " + escapeHtml(snapshot.user) : ""}<span class="subtle">· 采集 ${status.samples || 0} 次 / 连接尝试 ${status.attempts || 0} 次${status.pending ? " · 新连接下次启动生效" : ""}</span></div>
     ${warning ? `<p class="warning-text">${escapeHtml(warning)}</p>` : ""}
-    <p class="training-evidence">训练进度 · ${!status.last_sample_at ? "等待采样证据" : `最近采样有 ${live.length} 个存活任务，${known} 个已识别阶段`}</p>
-    </div>${trainingHealth(server)}<div class="training-settings">${button("server-settings", "连接设置")}${!server.pinned ? button("hide-server", "收起页面") : ""}</div></div>
-    <section class="panel"><div class="panel-header"><h2>GPU 与进程</h2><span class="subtle">${snapshot?.container ? "容器编号与平台 GPU 编号独立" : "整卡与进程显存分列"}</span></div><div class="table-scroll training-output" aria-label="SSH监控面板"><table><thead><tr><th>GPU</th><th>整卡显存 / GiB</th><th>利用率</th><th>温度</th><th>用户</th><th>PID</th><th>进程 / GiB</th><th>进程 / 配置</th><th>进程开始</th><th>已运行</th></tr></thead><tbody>${gpuRows}</tbody></table>${!gpuRows ? empty(snapshot?.gpu_error || "等待 SSH 采样", snapshot ? "采集器未返回可用 GPU 信息，训练进程状态见下方。" : "从 SSH 读取 GPU、本人进程和训练日志。") : ""}</div></section>
-    ${history ? button("toggle-history", `${state.showHistory.has(server.id) ? "收起" : "查看"}历史运行（${history}）`, 'class="quiet history-toggle"') : ""}
-    <div class="training-cards">${visible.map((card) => taskCard(card, server)).join("") || `<section class="panel">${empty(snapshot ? "无匹配训练进程" : "等待训练采集", `范围 ${server.project || "当前 SSH 用户"} · 脚本 ${server.scripts}`)}</section>`}</div>`;
+    <p class="training-evidence">训练进度 · ${!status.last_sample_at ? "等待采样证据" : `最近采样有 ${live.length} 个存活任务，${known} 个已识别阶段`}</p>`);
+  updateSection($(".training-health"), trainingHealth(server));
+  $("#gpu-scope").textContent = snapshot?.container ? "容器编号与平台 GPU 编号独立" : "整卡与进程显存分列";
+  const processes = snapshot?.gpu_processes || [];
+  const gpuRows = (snapshot?.gpus || []).flatMap((gpu) => {
+    const gpuProcesses = processes.filter((process) => process.gpu_index === gpu.index);
+    return (gpuProcesses.length ? gpuProcesses : [{}]).map((process) => `<tr><td>${snapshot.container ? "容器" : "GPU"} #${escapeHtml(gpu.index)}</td><td>${number(gpu.memory_used / 1024, 2)} / ${number(gpu.memory_total / 1024, 2)}</td><td>${meter(gpu.util, true)}</td><td>${number(gpu.temperature)}°C</td><td>${escapeHtml(process.user || "—")}</td><td>${escapeHtml(process.pid || "—")}</td><td>${process.memory_used == null ? "—" : number(process.memory_used / 1024, 2)}</td><td>${escapeHtml(process.process || "未读到 GPU 进程")}${process.config ? ` [${escapeHtml(process.config)}]` : ""}</td><td>${dateTime(process.started_at)}</td><td title="截至最近存活采样">${elapsed(process.started_at, snapshot.observed_at)}</td></tr>`);
+  }).join("");
+  updateSection($(".training-output tbody"), gpuRows);
+  updateSection($("#training-gpu-empty"), gpuRows ? "" : empty(snapshot?.gpu_error || "等待 SSH 采样", snapshot ? "采集器未返回可用 GPU 信息，训练进程状态见下方。" : "从 SSH 读取 GPU、本人进程和训练日志。"));
+  updateTrainingCards($(".training-cards"), visible, server, Boolean(snapshot));
+}
+
+function updateTrainingCards(container, cards, server, hasSample) {
+  if (!cards.length) {
+    updateSection(container, `<section class="panel">${empty(hasSample ? "无匹配训练进程" : "等待训练采集", `范围 ${server.project || "当前 SSH 用户"} · 脚本 ${server.scripts}`)}</section>`);
+    return;
+  }
+  // 保留其他任务的 DOM。当前卡片新增进度时，恢复其日志阅读位置和操作焦点。
+  container.previousMarkup = null;
+  const old = new Map([...container.children].map(node => [node.dataset.taskKey, node]));
+  const focus = document.activeElement;
+  for (const [i,card] of cards.entries()) {
+    const markup = taskCard(card, server);
+    let node = old.get(card.key);
+    old.delete(card.key);
+    if (!node || node.previousMarkup !== markup) {
+      const previews = [...(node?.querySelectorAll(".preview") || [])].map(pre => [pre.scrollLeft, pre.scrollTop]);
+      const template = document.createElement("template");
+      template.innerHTML = markup;
+      const next = template.content.firstElementChild;
+      next.dataset.taskKey = card.key;
+      next.previousMarkup = markup;
+      if (node) node.replaceWith(next);
+      node = next;
+      if (!node.isConnected) container.insertBefore(node, container.children[i] || null);
+      node.querySelectorAll(".preview").forEach((pre,j) => { if (previews[j]) pre.scrollTo(...previews[j]); });
+    }
+    if (node !== container.children[i]) container.insertBefore(node, container.children[i] || null);
+  }
+  for (const unused of old.values()) unused.remove();
+  if (focus && !focus.isConnected && focus.dataset.task && focus.dataset.action) {
+    container.querySelector(`[data-task="${CSS.escape(focus.dataset.task)}"][data-action="${CSS.escape(focus.dataset.action)}"]`)?.focus({preventScroll:true});
+  }
 }
 
 function taskCard(card, server) {
@@ -452,7 +519,7 @@ function serverSettings(snapshot) {
   const existing = servers.find((server) => server.id === state.editingServer);
   const server = existing || { id: "", name: "", ssh_alias: "", python: "python3", project: "", entry: "", internet_url: snapshot.default_internet_url, scripts: "train.py,trainer.py,train_*.py", stalled_minutes: 120, pinned: false };
   return `<div class="server-layout"><div class="server-list">${servers.map((item) => `<button type="button" class="${item.id === state.editingServer ? "active" : ""}" data-edit-server="${escapeHtml(item.id)}">${escapeHtml(item.name)}</button>`).join("")}${button("new-server", "＋ 添加服务器", 'class="add-server"')}</div><div><h2 class="form-section">${existing ? escapeHtml(existing.name) : "添加服务器"}</h2><form id="server-form" data-server="${escapeHtml(server.id)}"><div class="form-grid">${field("server-name", "显示名称", server.name, "text", "required")}${field("server-alias", "SSH 别名", server.ssh_alias, "text", "required")}${field("server-python", "远程 Python", server.python, "text", "required")}${field("server-project", "远程项目目录", server.project, "text", 'placeholder="可选，远程绝对路径"')}
-    ${field("server-internet-url", "外网探测网址", server.internet_url, "url", "required")}${field("server-nas-path", "NAS 共享目录", server.nas_path, "text", 'placeholder="/mnt/nas，留空跳过"')}${field("server-entry", "AutoDL 入口", server.entry, "text", 'placeholder="可选，例如 autodl-203-1"')}${field("server-scripts", "脚本 / 通配符", server.scripts, "text", "required")}${field("server-stalled", "无进展提醒 / 分钟", server.stalled_minutes, "number", 'min="1" required')}${check("server-pinned", "固定在导航栏", server.pinned)}</div><p class="form-note">外网探测使用服务器的默认网络访问所填网址。单独修改网址，下一次检查生效。SSH 连接修改在下次启动监控时生效。NAS 使用远程 Linux 绝对路径。</p><div class="form-actions">${existing ? button("open-server", "打开训练页") : ""}<button type="submit" class="primary">保存连接</button></div></form></div></div>`;
+    ${field("server-internet-url", "外网探测网址", server.internet_url, "url", "required")}${field("server-nas-path", "NAS 共享目录", server.nas_path, "text", 'placeholder="/mnt/nas，留空跳过"')}${field("server-entry", "AutoDL 入口", server.entry, "text", 'placeholder="可选，例如 autodl-203-1"')}${field("server-scripts", "脚本 / 通配符", server.scripts, "text", "required")}${field("server-stalled", "无进展提醒 / 分钟", server.stalled_minutes, "number", 'min="1" required')}${check("server-pinned", "固定在导航栏", server.pinned)}</div><p class="form-note">外网探测使用服务器的默认网络访问所填网址。单独修改网址，下一次检查生效。SSH 连接修改在下次启动监控时生效。NAS 使用远程 Linux 绝对路径。</p><div class="form-actions">${existing ? button("open-server", "打开训练页") + button("delete-server", "删除服务器", 'class="danger"') : ""}<button type="submit" class="primary">保存连接</button></div></form></div></div>`;
 }
 
 function aiSettingsForm(config, hasKey) {
@@ -475,34 +542,71 @@ function rememberEdit(input) {
   draft.fields.add(input.id);
   state.drafts.set(key, draft);
 }
-function filterSettings() {
+function renderSettings() {
+  if (!$("#settings-search")) $("#page").innerHTML = settingsPage();
   const query = state.settingsQuery.trim().toLowerCase();
-  document.querySelectorAll("[data-settings]").forEach(tab => {
+  const tabs = [...document.querySelectorAll("[data-settings]")];
+  for (const tab of tabs) {
     tab.hidden = !(tab.textContent + " " + tab.dataset.keywords).toLowerCase().includes(query);
-  });
+  }
+  const selected = tabs.find(tab => !tab.hidden && tab.dataset.settings === state.settingsTab) || tabs.find(tab => !tab.hidden);
+  for (const tab of tabs) {
+    tab.setAttribute("aria-selected", String(tab === selected));
+    tab.classList.toggle("active", tab === selected);
+  }
+  const content = $("#settings-content");
+  if (!selected) {
+    if (state.renderingKey !== "settings:empty") content.innerHTML = empty("没有匹配的设置", "可按 SSH、密钥、费用或图标查找。");
+    state.renderingKey = "settings:empty";
+    return;
+  }
+  const tab = selected.dataset.settings;
+  if (state.settingsTab !== tab) {
+    state.settingsTab = tab;
+    state.viewGeneration++;
+    void refresh();
+  }
+  if (state.settingsLoaded !== tab) {
+    state.renderingKey = "settings:loading";
+    content.innerHTML = empty("正在读取设置");
+    return;
+  }
+  if (state.renderingKey !== "settings:" + tab) {
+    state.renderingKey = "settings:" + tab;
+    void renderSettingsContent();
+  }
+  const remove = $('[data-action="delete-server"]', content);
+  if (remove) {
+    const status = state.snapshot.servers.find(item => item.id === remove.form.dataset.server)?.status;
+    remove.disabled = !status || status.active || status.busy || status.closing;
+    remove.title = remove.disabled ? "等待此服务器停止监控并完成收尾" : "";
+  }
 }
 async function renderSettingsContent() {
   const target = $("#settings-content");
-  if (!target || !state.snapshot) return;
-  filterSettings();
+  if (!target || !state.snapshot || state.renderingKey !== "settings:" + state.settingsTab) return;
+  // 忽略跨标签、筛选为空及重新进入设置页之前发出的旧异步响应。
+  const revision = target.contentRevision = (target.contentRevision || 0) + 1;
+  const tab = state.settingsTab;
+  const current = () => target.isConnected && target.contentRevision === revision && state.renderingKey === "settings:" + tab;
   if (state.settingsTab === "monitor") target.innerHTML = monitorSettings(state.snapshot);
   if (state.settingsTab === "servers") target.innerHTML = serverSettings(state.snapshot);
   if (state.settingsTab === "ai") {
     target.innerHTML = empty("正在读取 AI 设置");
     try {
       const response = await call("ai.settings");
-      if (state.page !== "settings" || state.settingsTab !== "ai") return;
+      if (!current()) return;
       state.aiSettings = response.settings || response.config || response;
       target.innerHTML = `${response.error ? `<p class="warning-text form-section">${escapeHtml(response.error)}</p>` : ""}${aiSettingsForm(state.aiSettings, response.has_key || response.key_saved)}`;
-    } catch (_) { target.innerHTML = empty("AI 设置读取失败", "请检查底部错误信息后重新打开此页。"); }
+    } catch (_) { if (current()) target.innerHTML = empty("AI 设置读取失败", "请检查底部错误信息后重新打开此页。"); }
   }
   if (state.settingsTab === "usage") {
     target.innerHTML = empty("正在读取用量账本");
     try {
       const usage = await call("ai.usage");
-      if (state.page !== "settings" || state.settingsTab !== "usage") return;
+      if (!current()) return;
       renderUsage(target, usage);
-    } catch (_) { target.innerHTML = empty("用量读取失败"); }
+    } catch (_) { if (current()) target.innerHTML = empty("用量读取失败"); }
   }
   if (state.settingsTab === "icon") {
     const icon = state.snapshot.icon || {};
@@ -526,26 +630,121 @@ function renderUsage(target, usage) {
   target.innerHTML = `<div class="toolbar"><h2>Token 与估计消费</h2><span class="spacer"></span>${button("usage-refresh", "刷新用量")}</div><pre class="detail-pre wrap-pre">${escapeHtml(usage.summary)}</pre>`;
 }
 
-function renderNetwork() {
-  const snapshot = state.network;
-  const entries = snapshot?.entries || [];
-  const query = state.networkFilter.trim().toLowerCase();
-  const rows = entries.filter((entry) => {
-    const closed = entry.closed_at != null;
-    return (state.networkView === "all" || (state.networkView === "closed" ? closed : !closed)) && (!query || JSON.stringify(entry).toLowerCase().includes(query));
-  });
-  const current = entries.filter((entry) => entry.closed_at == null);
-  const targets = snapshot?.targets || [];
-  const counts = { remote: 0, internal: 0, listener: 0, udp: 0 };
-  for (const entry of current) {
-    if (Object.hasOwn(counts, entry.classification)) counts[entry.classification] += 1;
+const NETWORK_COLUMNS = ["调用用途", "传输 / 上层", "请求网址 / SSH 目标", "状态", "进程 / PID", "源地址", "目标地址", "归因依据", "首次观测", "已观测时长"];
+const networkCollator = new Intl.Collator("zh-CN", { numeric: true });
+const SOCKET_STATES = { ESTABLISHED:"已建立（TCP）", SYN_SENT:"正在连接", SYN_RECEIVED:"等待握手", SYN_RCVD:"等待握手",
+  LISTEN:"监听", CLOSE_WAIT:"对端已关闭，待本机关闭", FIN_WAIT1:"等待关闭确认", FIN_WAIT2:"等待对端关闭",
+  CLOSING:"双方正在关闭", LAST_ACK:"等待最后确认", TIME_WAIT:"关闭后等待回收", CLOSED:"已关闭（TCP）", DELETE_TCB:"待删除", BOUND:"本机已绑定" };
+
+function networkRow(record, snapshotError) {
+  const closed = record.closed_at != null;
+  const stale = !closed && (snapshotError || record.state === "UNKNOWN");
+  const end = record.closed_at ?? record.last_seen;
+  const duration = record.first_seen && end ? end - record.first_seen : null;
+  const cells = [
+    record.purpose || record.process_name,
+    `${record.protocol} / ${record.application_protocol || "未核对"}${[1,2].includes(record.attribution_strength) ? "（候选）" : ""}`,
+    record.request_urls?.[0] || record.logical_target || "未核对",
+    closed ? "未再观察到" : stale ? "本轮未核实 · 上次观测" : SOCKET_STATES[record.state] || record.state,
+    `${record.process_name} (${record.pid})`, endpoint(record.local_address, record.local_port),
+    endpoint(record.remote_address, record.remote_port), record.attribution || "仅系统连接表",
+    dateTime(record.first_seen), elapsed(record.first_seen, end),
+  ];
+  return { record, cells, stale, duration };
+}
+
+function updateNetworkRows(body, rows) {
+  const old = new Map([...body.rows].map(node => [node.dataset.networkId, node]));
+  const focused = document.activeElement?.dataset.networkId;
+  for (const [i,{record,cells,stale}] of rows.entries()) {
+    let node = old.get(record.id);
+    if (!node) {
+      node = document.createElement("tr");
+      node.className = "network-row";
+      node.dataset.networkId = record.id;
+      node.tabIndex = 0;
+      for (const _ of cells) node.insertCell();
+      node.cells[2].className = "service";
+    }
+    old.delete(record.id);
+    node.classList.toggle("stale", stale);
+    cells.forEach((value,index) => {
+      const cell = node.cells[index], text = String(value ?? "");
+      if (cell.textContent !== text) cell.textContent = text;
+    });
+    const urls = record.request_urls?.join("\n") || cells[2];
+    if (node.cells[2].title !== urls) node.cells[2].title = urls;
+    if (body.rows[i] !== node) body.insertBefore(node, body.rows[i] || null);
   }
-  const observations = [...new Map((snapshot?.observations || []).map((item) => [`${item.pid}/${item.url}`, item])).values()];
-  return `<div class="toolbar"><select id="network-view" aria-label="连接记录范围"><option value="current" ${state.networkView === "current" ? "selected" : ""}>当前记录</option><option value="closed" ${state.networkView === "closed" ? "selected" : ""}>未再观察到</option><option value="all" ${state.networkView === "all" ? "selected" : ""}>全部记录</option></select><input id="network-filter" class="filter-input" placeholder="筛选用途、网址、进程或地址" aria-label="筛选网络连接" value="${escapeHtml(state.networkFilter)}"><label><input id="network-auto" type="checkbox" ${state.networkAutomatic ? "checked" : ""}>每 3 秒刷新</label>${button("network-refresh", "立即刷新")}</div>
-    <div class="inline-status"><span class="signal"></span>远端 TCP ${counts.remote} · 回环 TCP ${counts.internal} · 监听 ${counts.listener} · UDP ${counts.udp} · 未再观察 ${entries.length - current.length} · 快照 ${clock(snapshot?.captured_at)}${snapshot?.elapsed_seconds != null ? ` · 读取 ${number(snapshot.elapsed_seconds, 3)} 秒` : ""}</div>
-    ${snapshot?.errors?.length ? `<p class="warning-text top-gap">${escapeHtml(snapshot.errors.join("；"))}</p>` : ""}
-    <section class="panel top-gap"><div class="panel-header"><h2>本实例连接</h2><span class="subtle">系统表与请求观测</span></div><div class="table-scroll network-table"><table><thead><tr><th>调用用途</th><th>传输 / 上层</th><th>请求网址 / SSH 目标</th><th>状态</th><th>进程 / PID</th><th>源地址</th><th>目标地址</th><th>归因依据</th></tr></thead><tbody>${rows.map((record) => `<tr class="network-row" data-network-id="${escapeHtml(record.id)}" tabindex="0"><td>${escapeHtml(record.purpose || record.process_name)}</td><td>${escapeHtml(record.protocol)} / ${escapeHtml(record.application_protocol || "未核对")}${String(record.attribution).startsWith("候选") ? "（候选）" : ""}</td><td class="service" title="${escapeHtml((record.request_urls || []).join("\n"))}">${escapeHtml(record.request_urls?.[0] || record.logical_target || "未核对")}</td><td>${record.closed_at != null ? "未再观察到" : escapeHtml(record.state)}</td><td>${escapeHtml(record.process_name)} (${record.pid})</td><td>${escapeHtml(endpoint(record.local_address, record.local_port))}</td><td>${escapeHtml(endpoint(record.remote_address, record.remote_port))}</td><td>${escapeHtml(record.attribution || "仅系统连接表")}</td></tr>`).join("")}</tbody></table>${!rows.length ? empty(snapshot ? "当前没有匹配记录" : "正在读取本机连接") : ""}</div></section>
-    <details class="panel network-note"><summary>服务地址与请求观测</summary><div class="table-scroll top-gap"><table><thead><tr><th>用途</th><th>协议</th><th>配置地址</th></tr></thead><tbody>${targets.map((target) => `<tr><td>${escapeHtml(target.purpose)}</td><td>${escapeHtml(target.kind)}</td><td>${escapeHtml(target.target)}</td></tr>`).join("")}</tbody></table></div>${observations.length ? `<div class="table-scroll top-gap"><table><thead><tr><th>请求用途</th><th>PID</th><th>已观测请求网址</th><th>最近观测</th></tr></thead><tbody>${observations.map((item) => `<tr><td>${escapeHtml(item.purpose)}</td><td>${escapeHtml(item.pid)}</td><td>${escapeHtml(item.url)}</td><td>${clock(item.observed_at)}</td></tr>`).join("")}</tbody></table></div>` : ""}<p class="top-gap">配置地址与逐连接请求证据分别显示。连接数按本机系统快照统计，HTTP 可复用 TCP，本机回环也显示 TCP。候选及未核对会明确标注。</p></details>`;
+  for (const unused of old.values()) unused.remove();
+  if (focused && document.activeElement?.dataset.networkId !== focused) {
+    body.querySelector(`[data-network-id="${CSS.escape(focused)}"]`)?.focus({preventScroll:true});
+  }
+}
+
+function renderNetwork() {
+  const page = $("#page");
+  if (!$("#network-view", page)) {
+    page.innerHTML = `<div class="toolbar"><select id="network-view" aria-label="连接记录范围"><option value="current">当前记录</option><option value="closed">未再观察到</option><option value="all">全部记录</option></select><input id="network-filter" class="filter-input" placeholder="筛选用途、网址、进程或地址" aria-label="筛选网络连接"><label><input id="network-auto" type="checkbox"> 每 3 秒刷新</label>${button("network-refresh", "立即刷新")}</div>
+      <div id="network-summary" class="inline-status"></div><p id="network-errors" class="warning-text top-gap" role="status" hidden></p>
+      <section class="panel top-gap"><div class="panel-header"><h2>本实例连接</h2><span class="subtle">系统表与请求观测</span></div><div class="table-scroll network-table"><table><thead><tr>${NETWORK_COLUMNS.map((name,index)=>`<th scope="col"><button type="button" data-network-sort="${index}">${name}</button></th>`).join("")}</tr></thead><tbody></tbody></table><div id="network-empty"></div></div></section>
+      <details class="panel network-note"><summary>服务地址与请求观测</summary><div class="table-scroll top-gap"><table><thead><tr><th>用途</th><th>协议</th><th>配置地址</th></tr></thead><tbody id="network-targets"></tbody></table></div>
+      <div id="network-requests" class="table-scroll top-gap"><table><thead><tr><th>请求用途</th><th>PID</th><th>已观测请求网址</th><th>最近观测</th></tr></thead><tbody></tbody></table></div>
+      <p class="top-gap">配置地址与逐连接请求证据分别显示。连接数按本机系统快照统计，HTTP 可复用 TCP，本机回环也显示 TCP。候选及未核对会明确标注。</p></details>`;
+  }
+  const snapshot = state.network;
+  const table = $(".network-table", page);
+  const display = JSON.stringify([state.networkFilter, state.networkView, state.networkAutomatic, state.networkSort, state.networkDescending, state.networkError]);
+  if (table.snapshot === snapshot && table.display === display) return;
+  table.snapshot = snapshot;
+  table.display = display;
+  $("#network-view").value = state.networkView;
+  const input = $("#network-filter");
+  if (input.value !== state.networkFilter) input.value = state.networkFilter;
+  $("#network-auto").checked = state.networkAutomatic;
+  const entries = snapshot?.entries || [];
+  const query = state.networkFilter.trim().toLocaleLowerCase();
+  const counts = { remote: 0, internal: 0, listener: 0, udp: 0 };
+  let staleCount = 0, closedCount = 0;
+  const rows = entries.map(entry => networkRow(entry, Boolean(state.networkError))).filter(row => {
+    const closed = row.record.closed_at != null;
+    if (closed) closedCount++;
+    else if (row.stale) staleCount++;
+    else if (Object.hasOwn(counts, row.record.classification)) counts[row.record.classification]++;
+    return (state.networkView === "all" || closed === (state.networkView === "closed")) &&
+      (!query || row.cells.concat(row.record.request_urls || []).join(" ").toLocaleLowerCase().includes(query));
+  });
+  const index = state.networkSort;
+  if (index !== null) {
+    const sortValue = row => index === 4 ? row.record.pid : index === 8 ? row.record.first_seen : index === 9 ? row.duration : row.cells[index];
+    rows.sort((left, right) => {
+      const a = sortValue(left), b = sortValue(right);
+      // 未知时长始终排在有证据的时长之后。
+      if (a == null || b == null) return Number(a == null) - Number(b == null);
+      const order = typeof a === "number" ? a - b : networkCollator.compare(a, b);
+      return state.networkDescending ? -order : order;
+    });
+  }
+  for (const [i,th] of [...table.querySelectorAll("th")].entries()) {
+    if (i === index) th.setAttribute("aria-sort", state.networkDescending ? "descending" : "ascending");
+    else th.removeAttribute("aria-sort");
+  }
+  const errors = [state.networkError, ...(snapshot?.errors || [])].filter(Boolean);
+  const warning = $("#network-errors");
+  warning.hidden = !errors.length;
+  warning.textContent = errors.join(" · ");
+  const known = counts.remote + counts.internal + counts.listener + counts.udp;
+  const summary = errors.length && !known ? "当前连接数未核实" : `远端 TCP ${counts.remote} · 回环 TCP ${counts.internal} · 监听 ${counts.listener} · UDP ${counts.udp}`;
+  $("#network-summary").textContent = snapshot || errors.length
+    ? `${summary}${errors.length && known ? "（本轮已核实）" : ""} · 未再观察 ${closedCount}${staleCount ? ` · 本轮未核实 ${staleCount}` : ""} · 快照 ${clock(snapshot?.captured_at)}${snapshot?.elapsed_seconds != null ? ` · 读取 ${number(snapshot.elapsed_seconds, 3)} 秒` : ""}`
+    : "正在读取本机连接";
+  // 固定表格、表头和仍在本页的连接行，只修改本轮发生变化的单元格。
+  updateNetworkRows($("tbody", table), rows);
+  updateSection($("#network-empty"), rows.length ? "" : empty(errors.length && !entries.length ? "读表未完成，连接数未知" : snapshot ? "当前没有匹配记录" : "正在读取本机连接"));
+  updateSection($("#network-targets"), (snapshot?.targets || []).map(t=>`<tr><td>${escapeHtml(t.purpose)}</td><td>${escapeHtml(t.kind)}</td><td>${escapeHtml(t.target)}</td></tr>`).join(""));
+  const observations = [...new Map((snapshot?.observations || []).map(item => [`${item.pid}/${item.url}`, item])).values()];
+  $("#network-requests").hidden = !observations.length;
+  updateSection($("#network-requests tbody"), observations.map(item=>`<tr><td>${escapeHtml(item.purpose)}</td><td>${escapeHtml(item.pid)}</td><td>${escapeHtml(item.url)}</td><td>${clock(item.observed_at)}</td></tr>`).join(""));
 }
 
 function endpoint(address, port) {
@@ -571,28 +770,10 @@ function render() {
     updateLogOutput();
     return;
   }
-  if (state.page === "settings") {
-    if (state.renderingKey !== "settings") {
-      $("#page").innerHTML = settingsPage();
-      state.renderingKey = "settings";
-      renderSettingsContent();
-    }
-    return;
-  }
-  const key = JSON.stringify(state.page === "network" ? [state.page, state.network, state.networkView, state.networkFilter, state.networkAutomatic]
-      : [state.page, selected, state.showHistory.has(selected?.id)]);
-  if (state.renderingKey === key) return;
-  state.renderingKey = key;
-  const intervalValue = $("#training-interval")?.value;
-  const filterFocused = document.activeElement?.id === "network-filter";
-  const selection = filterFocused ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
-  $("#page").innerHTML = state.page === "network" ? renderNetwork()
-    : selected ? trainingPage(selected) : empty("服务器已移除", "在全局设置中添加连接。");
-  if (intervalValue != null && $("#training-interval")) $("#training-interval").value = intervalValue;
-  if (filterFocused) {
-    $("#network-filter").focus();
-    $("#network-filter").setSelectionRange(...selection);
-  }
+  if (state.page === "settings") return renderSettings();
+  if (state.page === "network") return renderNetwork();
+  if (selected) return renderTraining(selected);
+  $("#page").innerHTML = empty("服务器已移除", "在全局设置中添加连接。");
 }
 
 function refresh() {
@@ -609,6 +790,7 @@ async function readPage() {
     const snapshot = await api.invoke("snapshot", params);
     if (generation !== state.viewGeneration) return;
     state.loadedView = state.page;
+    if (params.view === "settings") state.settingsLoaded = params.section;
     if (snapshot.platform) state.resourcePage = snapshot.platform.page;
     if (snapshot.log_batch) {
       const batch = snapshot.log_batch;
@@ -636,12 +818,22 @@ async function readPage() {
 
 async function refreshNetwork() {
   if (state.page !== "network" || state.networkBusy || state.desktopClosing) return;
+  const generation = state.viewGeneration;
   state.networkBusy = true;
   try {
-    state.network = await call("network.snapshot");
-    if (state.page === "network") render();
+    const snapshot = await api.invoke("network.snapshot");
+    if (generation !== state.viewGeneration) return;
+    state.network = snapshot;
+    state.networkError = "";
+  } catch (error) {
+    // IPC 失败时保留最近快照，当前记录失去本轮核验证据。
+    if (generation === state.viewGeneration) state.networkError = error.message || String(error);
   } finally {
     state.networkBusy = false;
+    if (state.page === "network" && !state.desktopClosing) {
+      if (generation === state.viewGeneration) render();
+      else void refreshNetwork();  // 离开又返回时，旧操作结束后才为新页面读表。
+    }
   }
 }
 
@@ -702,16 +894,26 @@ document.addEventListener("click", async (event) => {
   try {
     if (target.dataset.page) return navigate(target.dataset.page);
     if (target.dataset.settings) {
+      if (target.dataset.settings === state.settingsTab) return;
       state.settingsTab = target.dataset.settings;
-      return navigate("settings");
+      state.viewGeneration++;
+      renderSettings();
+      return refresh();
     }
     if (target.dataset.editServer) {
       state.editingServer = target.dataset.editServer;
       return renderSettingsContent();
     }
+    if (target.dataset.networkSort != null) {
+      const index = Number(target.dataset.networkSort);
+      state.networkDescending = state.networkSort === index && !state.networkDescending;
+      state.networkSort = index;
+      return renderNetwork();
+    }
     if (target.dataset.networkId) {
       const record = state.network.entries.find((item) => item.id === target.dataset.networkId);
-      const details = [`用途 ${record.purpose || "—"}`, `进程 ${record.process_name} · PID ${record.pid}`, `协议 ${record.protocol} / ${record.application_protocol || "未核对"}`, `状态 ${record.state}`, `源地址 ${endpoint(record.local_address, record.local_port)}`, `目标地址 ${endpoint(record.remote_address, record.remote_port)}`, `归因 ${record.attribution || "仅系统表"}`, `首次观察 ${dateTime(record.first_seen)}`, `最近观察 ${dateTime(record.last_seen)}`, `已观察 ${elapsed(record.first_seen, record.closed_at || record.last_seen)}`, record.network_hint || "", ...(record.request_urls || [])];
+      const row = networkRow(record, Boolean(state.networkError));
+      const details = [`用途 ${record.purpose || "—"}`, `进程 ${record.process_name} · PID ${record.pid}`, `协议 ${record.protocol} / ${record.application_protocol || "未核对"}`, `状态 ${row.cells[3]}`, `源地址 ${endpoint(record.local_address, record.local_port)}`, `目标地址 ${endpoint(record.remote_address, record.remote_port)}`, `归因 ${record.attribution || "仅系统表"}`, `首次观察 ${dateTime(record.first_seen)}`, `最近观察 ${dateTime(record.last_seen)}`, `已观察 ${row.cells[9]}`, record.network_hint || "", ...(record.request_urls || [])];
       return openDialog("连接详情", `<pre class="detail-pre">${escapeHtml(details.filter(Boolean).join("\n"))}</pre>`);
     }
     const action = target.dataset.action;
@@ -764,13 +966,18 @@ document.addEventListener("click", async (event) => {
         throw error;
       }
     }
-    if (action === "training-start") await call("training.start", { server_id: server.id, interval: Number($("#training-interval").value) }, target);
+    if (action === "training-start") {
+      const interval = $("#training-interval"), submitted = interval.value;
+      await call("training.start", { server_id: server.id, interval: Number(submitted) }, target);
+      interval.defaultValue = submitted;
+    }
     if (action === "training-stop") await call("training.stop", { server_id: server.id }, target);
     if (action === "training-check-health") await call("training.check_health", { server_id: server.id }, target);
     if (action === "training-health-report") return openHealthReport(server);
     if (action === "server-settings") {
       state.editingServer = server.id;
       state.settingsTab = "servers";
+      state.settingsQuery = "";
       return navigate("settings");
     }
     if (action === "hide-server") {
@@ -790,12 +997,29 @@ document.addEventListener("click", async (event) => {
     if (action === "new-server" || action === "add-server") {
       state.editingServer = null;
       state.settingsTab = "servers";
+      if (state.page !== "settings") state.settingsQuery = "";
       if (state.page !== "settings") return navigate("settings");
       return renderSettingsContent();
     }
     if (action === "open-server") {
       state.temporaryServers.add(state.editingServer);
       return navigate("server:" + state.editingServer);
+    }
+    if (action === "delete-server") {
+      const saved = state.snapshot.servers.find(item => item.id === target.form.dataset.server);
+      if (!saved) return;
+      const confirmed = { id: saved.id, name: saved.name, ssh_alias: saved.ssh_alias };
+      if (!await confirmAction("删除服务器连接", `从本机移除「${saved.name}」及其导航入口？\nSSH 别名 ${saved.ssh_alias}\n服务器上的训练、已存规则和用量记录继续保留。`)) return;
+      await call("servers.delete", { server_id: saved.id, confirmed }, target);
+      state.temporaryServers.delete(saved.id);
+      state.showHistory.delete(saved.id);
+      for (const [key, draft] of state.drafts) {
+        if (draft.tab === "servers" && draft.serverId === saved.id) state.drafts.delete(key);
+      }
+      if (state.editingServer === saved.id) state.editingServer = null;
+      await refresh();
+      if (state.page === "settings" && state.settingsTab === "servers") await renderSettingsContent();
+      return toast("服务器连接已删除。");
     }
     if (action === "network-refresh") return await refreshNetwork();
     if (action === "usage-refresh") return await renderSettingsContent();
@@ -926,7 +1150,7 @@ document.addEventListener("change", async (event) => {
 
 document.addEventListener("input", (event) => {
   rememberEdit(event.target);
-  if (event.target.id === "settings-search") { state.settingsQuery = event.target.value; filterSettings(); }
+  if (event.target.id === "settings-search") { state.settingsQuery = event.target.value; renderSettings(); }
   if (event.target.id === "network-filter") {
     state.networkFilter = event.target.value;
     render();
@@ -982,7 +1206,7 @@ if (!api) {
 } else {
   api.onEvent((event) => {
     const name = event.event || event.type;
-    if (name === "platform.changed" && state.page === "platform") return void refresh();
+    if (name === "platform.changed" && state.page === "platform" && !document.hidden) return void refresh();
     const message = event.data?.message || event.message;
     if (name === "update") updateStatus(event.data);
     if (name === "check-update") checkUpdates().catch(() => {});
@@ -1011,8 +1235,22 @@ if (!api) {
   });
   refresh();
   call("desktop.update.status").then(updateStatus).catch(() => {});
-  setInterval(refresh, 1500); // 读取后台内存状态，实际平台与SSH采样由Python服务按用户间隔调度。
-  setInterval(() => {
-    if (state.page === "network" && state.networkAutomatic) refreshNetwork().catch(() => {});
-  }, 3000);
+  let snapshotTimer, networkTimer;
+  function schedulePolling() {
+    clearInterval(snapshotTimer);
+    clearInterval(networkTimer);
+    // 窗口隐藏时降低快照频率，暂停本机读表。后台业务采样仍按用户间隔运行。
+    snapshotTimer = setInterval(refresh, document.hidden ? 15000 : 1500);
+    if (!document.hidden) networkTimer = setInterval(() => {
+      if (state.page === "network" && state.networkAutomatic) void refreshNetwork();
+    }, 3000);
+  }
+  schedulePolling();
+  document.addEventListener("visibilitychange", () => {
+    schedulePolling();
+    if (!document.hidden) {
+      void refresh();
+      if (state.page === "network" && state.networkAutomatic) void refreshNetwork();
+    }
+  });
 }

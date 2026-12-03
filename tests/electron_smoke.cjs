@@ -34,7 +34,7 @@ async function wait(check, message, attempts = 160) {
     if (result) return result
     await pause(150)
   }
-  throw new Error(message)
+  throw new Error(typeof message === 'function' ? message() : message)
 }
 
 async function run() {
@@ -100,7 +100,7 @@ async function run() {
       }
       const value = await fs.readFile(path.join(isolated, '.ui', 'electron', 'DevToolsActivePort'), 'utf8').catch(() => '')
       return value.split('\n')[0].trim()
-    }, '未取得本机Electron调试端口。', launcherMode ? 800 : 160) // 冷启动还包括轻量EXE和Conda环境检查。
+    }, () => '未取得本机Electron调试端口。' + diagnostic, launcherMode ? 800 : 160) // 冷启动还包括轻量EXE和Conda环境检查。
     const page = await wait(async () => {
       const pages = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json()
       return pages.find(item => item.url === 'autogpu://app/index.html')
@@ -239,6 +239,12 @@ async function run() {
     assert.match(await fs.readFile(path.join(isolated, '.ui', 'preferences.yaml'), 'utf8'), /custom_preserved: kept/)
     assert.match(await fs.readFile(path.join(isolated, '.ui', 'preferences.yaml'), 'utf8'), /theme: light/)
     await evaluate("const u=document.querySelector('#monitor-user');u.value='跨页草稿';u.dispatchEvent(new Event('input',{bubbles:true}))")
+    await evaluate("const search=document.querySelector('#settings-search');search.focus();search.value='SSH';search.dispatchEvent(new Event('input',{bubbles:true}))")
+    await wait(() => evaluate("!!document.querySelector('#server-form') && document.querySelector('[data-settings=servers]').getAttribute('aria-selected')==='true'"), '检索没有切换到首个匹配设置页')
+    assert.equal(await evaluate("document.activeElement===search"),true)
+    await evaluate("search.value='没有这个关键词';search.dispatchEvent(new Event('input',{bubbles:true}))")
+    assert.match(await evaluate("document.querySelector('#settings-content').textContent"),/没有匹配的设置/)
+    await evaluate("search.value='';search.dispatchEvent(new Event('input',{bubbles:true}))")
     await evaluate("document.querySelector('[data-settings=servers]').click()")
     await wait(() => evaluate("!!document.querySelector('#server-form')"), '服务器设置未打开。')
     assert.equal(await evaluate("document.querySelector('#server-internet-url').value"), 'https://github.com/')
@@ -274,6 +280,23 @@ async function run() {
     assert.match(await evaluate("document.querySelector('[data-health=nas]').textContent"), /待检查/)
     assert.equal(await evaluate("document.querySelector('[data-health=internet] .health-target').textContent"), 'https://pypi.org/')
     assert.equal(await evaluate("document.querySelector('[data-action=training-health-report]').disabled"), true)
+    const trainingView = await evaluate(`(() => {
+      const server=structuredClone(selectedServer())
+      server.snapshot={gpus:Array.from({length:40},(_,index)=>({index,memory_total:32768,util:index})),
+        cards:['one','two'].map(key=>({key,alive:true,pid:1,progress:{phase:'unknown'},preview:'sample'}))}
+      renderTraining(server)
+      const pane=document.querySelector('.training-output'), interval=document.querySelector('#training-interval')
+      pane.style.height='300px';pane.scrollTop=90;interval.focus();interval.value='137'
+      server.snapshot.gpus[0].util=93;renderTraining(server)
+      const stable=[pane===document.querySelector('.training-output'),pane.scrollTop,pane.clientHeight,interval===document.activeElement,interval.value]
+      const second=document.querySelector('[data-task-key=two]')
+      server.snapshot.cards[0].status='新进度';renderTraining(server)
+      const sameCard=second===document.querySelector('[data-task-key=two]')
+      second.querySelector('[data-action=training-log]').focus()
+      server.snapshot.cards[1].status='已采样';renderTraining(server)
+      return [...stable,sameCard && document.activeElement.dataset.task==='two']
+    })()`)
+    assert.ok(trainingView[0] && trainingView[1]===90 && trainingView[2]>=290 && trainingView[3] && trainingView[4]==='137' && trainingView[5], '训练快照刷新丢失阅读状态 '+JSON.stringify(trainingView))
     await evaluate("document.querySelector('[data-action=server-settings]').click()")
     await wait(() => evaluate("!!document.querySelector('#server-pinned')"), '连接设置入口未打开。')
     await evaluate("document.querySelector('#server-pinned').click()")
@@ -308,8 +331,51 @@ async function run() {
     assert.ok(Array.isArray(network.entries))
     await evaluate("document.querySelector('#network-nav').click()")
     await wait(() => evaluate("!!document.querySelector('#network-view')"), '网络详情页面未打开。')
+    const netView = await evaluate(`(() => {
+      state.networkAutomatic=false
+      const record=(pid,i)=>({id:'internal-identifier-'+i,pid,process_name:'ssh.exe',protocol:'TCP4',purpose:'训练 SSH',
+        application_protocol:'SSH',local_address:'127.0.0.1',local_port:1020+i,remote_address:'192.0.2.1',remote_port:22,
+        state:i?'ESTABLISHED':'UNKNOWN',classification:'remote',first_seen:100,last_seen:110,closed_at:null})
+      const entries=Array.from({length:42},(_,i)=>record(100-i,i))
+      state.network={entries,captured_at:120,targets:[],observations:[],errors:['部分系统表不可读']}
+      render()
+      const details=document.querySelector('.network-note'), table=document.querySelector('.network-table')
+      const input=document.querySelector('#network-filter')
+      details.open=true; input.focus();input.value='SSH';input.dispatchEvent(new Event('input',{bubbles:true}));input.setSelectionRange(1,2)
+      const existing=table.querySelector('tbody tr')
+      table.scrollTop=110;state.network={...state.network,captured_at:125};render()
+      const stable=existing===table.querySelector('tbody tr') && details.open && details===document.querySelector('.network-note') && table.scrollTop===110 &&
+        document.activeElement===input && input.selectionStart===1 && input.selectionEnd===2
+      document.querySelector('[data-network-sort="4"]').click()
+      const ascending=table.querySelector('tbody tr td:nth-child(5)').textContent
+      document.querySelector('[data-network-sort="4"]').click()
+      const descending=table.querySelector('tbody tr td:nth-child(5)').textContent
+      const stale=table.querySelector('.stale td:nth-child(4)').textContent
+      input.value='internal-identifier';input.dispatchEvent(new Event('input',{bubbles:true}))
+      const hiddenDoesNotMatch=!table.querySelector('.network-row')
+      state.networkFilter='';state.networkSort=null;state.network={entries:[],errors:['本机读表失败'],captured_at:126};render()
+      const unknown=document.querySelector('#network-summary').textContent
+      state.networkAutomatic=true
+      return [stable,ascending,descending,stale,hiddenDoesNotMatch,unknown]
+    })()`)
+    assert.equal(netView[0],true,'网络快照刷新丢失滚动、折叠或输入选择')
+    assert.match(netView[1],/\(59\)/);assert.match(netView[2],/\(100\)/)
+    assert.match(netView[3],/未核实/);assert.equal(netView[4],true);assert.match(netView[5],/当前连接数未核实/)
     await evaluate("document.querySelector('#settings-nav').click()")
     await wait(() => evaluate("!!document.querySelector('[data-settings=ai]')"), '全局设置导航未恢复。')
+    await evaluate("window.watcher.invoke('servers.save',{id:'delete-fixture',name:'待删除的隔离连接',ssh_alias:'delete-example'})")
+    await evaluate("document.querySelector('[data-settings=servers]').click()")
+    await wait(() => evaluate("!!document.querySelector('[data-edit-server=delete-fixture]')"), '待删除连接未载入')
+    await evaluate("document.querySelector('[data-edit-server=delete-fixture]').click()")
+    await wait(() => evaluate("!!document.querySelector('[data-action=delete-server]:enabled')"), '删除入口未就绪')
+    // 模拟本次原生确认框的两个选择，业务方法、磁盘持久化与导航均走实际入口。
+    await evaluate("window.savedConfirm=confirmAction;window.deletionPrompts=[];confirmAction=async(title,message)=>{deletionPrompts.push([title,message]);return false};document.querySelector('[data-action=delete-server]').click()")
+    assert.equal(await evaluate("window.watcher.invoke('snapshot',{view:'settings',section:'servers'}).then(s=>s.servers.some(v=>v.id==='delete-fixture'))"),true)
+    assert.match(await evaluate("deletionPrompts[0][1]"),/待删除的隔离连接.*[\s\S]*delete-example/)
+    await evaluate("confirmAction=async()=>true;document.querySelector('[data-action=delete-server]').click()")
+    await wait(() => evaluate("!document.querySelector('[data-edit-server=delete-fixture]') && !document.querySelector('[data-action=delete-server]')"), '删除确认后列表或编辑对象未更新')
+    assert.doesNotMatch(await fs.readFile(path.join(isolated,'.ui/servers.yaml'),'utf8'),/delete-fixture/)
+    await evaluate("confirmAction=window.savedConfirm;delete window.savedConfirm;delete window.deletionPrompts")
     await evaluate("document.querySelector('[data-settings=ai]').click()")
     await wait(() => evaluate("!!document.querySelector('#ai-form')"), 'AI设置表单未打开。')
     assert.deepEqual(await evaluate("[...document.querySelector('#ai-tier').options].map(o=>o.value)"), ['flex', 'default'])
@@ -325,6 +391,23 @@ async function run() {
     assert.ok(checkbox.labelWidth >= 350 && checkbox.labelHeight < 80, JSON.stringify(checkbox))
     assert.ok(checkbox.textWidth >= 150 && checkbox.gap >= 0 && checkbox.gap <= 16 && checkbox.overflow <= 1, JSON.stringify(checkbox))
     const ai = await evaluate("window.watcher.invoke('ai.settings')")
+    const polling = await evaluate(`(() => {
+      const delays=[], original=window.setInterval, hidden=Object.getOwnPropertyDescriptor(document,'hidden')
+      try {
+        window.setInterval=(callback,delay,...args)=>{delays.push(delay);return original(callback,delay,...args)}
+        Object.defineProperty(document,'hidden',{value:true,configurable:true})
+        document.dispatchEvent(new Event('visibilitychange'))
+        const background=delays.splice(0)
+        Object.defineProperty(document,'hidden',{value:false,configurable:true})
+        document.dispatchEvent(new Event('visibilitychange'))
+        return [background,delays.slice()]
+      } finally {
+        window.setInterval=original
+        if(hidden)Object.defineProperty(document,'hidden',hidden);else delete document.hidden
+        document.dispatchEvent(new Event('visibilitychange'))
+      }
+    })()`)
+    assert.deepEqual(polling, [[15000],[1500,3000]], '窗口可见性变更未正确调整快照与本机读表频率')
     assert.ok(!Object.hasOwn(ai, 'key') && !Object.hasOwn(ai, 'api_key'))
     assert.equal(await evaluate("window.watcher.invoke('arbitrary.execute', {}).then(()=>false,e=>e.message.includes('未知'))"), true)
     assert.equal(await evaluate("window.watcher.invoke('icon.import', {path:'C:/invalid-secret.ico'}).then(()=>false,e=>e.message.includes('文件对话框'))"), true)
@@ -376,7 +459,7 @@ async function run() {
         state.logCursor=24
         state.snapshot.theme='dark'
         applyTheme('dark')
-        window.showFixturePage = page => { state.page=state.loadedView=page; state.renderingKey=''; render() }
+        window.showFixturePage = page => { state.page=state.loadedView=page; state.settingsLoaded=state.settingsTab; state.renderingKey=''; render() }
         showFixturePage('platform')
       })()`)
       await capture('platform-dark.png')

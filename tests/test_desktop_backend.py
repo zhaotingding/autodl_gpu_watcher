@@ -62,6 +62,99 @@ class DesktopBackendTest(unittest.TestCase):
             self.backend.dispatch("preferences.save", {"preferences": {"poll": "0"}})
         self.assertEqual(read_settings(path), saved)
 
+    def test_repeated_settings_snapshots_read_from_memory_after_save_import_and_reset(self):
+        site = {"endpoint": "https://fixture.invalid/metrics", "auth_mode": "form", "password_auth": False}
+        self.backend.save_preferences({"telemetry": site})
+        original = self.backend.dispatch("icon.settings")
+        self.backend.dispatch("icon.import", {"path": original["path"]})
+        imported = self.backend.dispatch("icon.settings")
+        self.assertNotEqual(imported["path"], original["path"])
+        with patch.object(Path, "read_text", side_effect=AssertionError("设置轮询读盘")), \
+             patch.object(Path, "is_file", side_effect=AssertionError("设置轮询查询文件")), \
+             patch.object(Path, "exists", side_effect=AssertionError("设置轮询查询路径")):
+            for _ in range(2):
+                self.assertEqual(self.backend.snapshot("settings", section="icon")["icon"], imported)
+                public = self.backend.snapshot("settings", section="monitor")["preferences"]["telemetry"]
+                self.assertEqual(public["endpoint"], site["endpoint"])
+                self.assertNotIn("password", public)
+        self.assertEqual(self.backend.dispatch("icon.reset")["path"], original["path"])
+        self.assertEqual(self.backend.snapshot("settings", section="icon")["icon"]["path"], original["path"])
+
+    def test_public_preferences_project_only_the_theme_and_preserve_private_ui_values_on_disk(self):
+        value = read_settings(self.backend.preference_path) if self.backend.preference_path.exists() else {}
+        value["ui"] = {"theme": "dark", "zoom": 125, "api_key": "FIXTURE_UI_SECRET"}
+        write_settings(self.backend.preference_path, value)
+        saved = self.backend.save_preferences({"ui": {"theme": "light"}})
+        self.assertEqual(saved["ui"], {"theme": "light"})
+        for view in (self.backend.snapshot("settings", section="monitor"), self.backend.snapshot()):
+            self.assertNotIn("FIXTURE_UI_SECRET", json.dumps(view, default=_json_value))
+        self.assertEqual(read_settings(self.backend.preference_path)["ui"], {**value["ui"], "theme": "light"})
+
+    def test_stop_finishing_does_not_allow_removal_until_the_full_log_read_settles(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from training_helpers import wait_training
+        self.backend.save_server({"id": "one", "name": "第一台", "ssh_alias": "first"})
+        self.backend.training.start("one", 60)
+        state = self.backend.training.states["one"]
+        card = {"key": "boot:1:2", "pid": 1, "alive": True, "log_path": "/logs/train.log", "log_identity": "1:42",
+                "log_sources": [{"path": "/logs/train.log", "identity": "1:42"}]}
+        state["snapshot"] = {"cards": [card]}
+        entered, finish = Event(), Event()
+        def read(_):
+            entered.set()
+            finish.wait(3)
+            return {"path": card["log_path"], "content": "fixture"}
+        params = {"server_id": "one", "confirmed": {"id": "one", "name": "第一台", "ssh_alias": "first"}}
+        with patch.object(state["connection"], "read_log", side_effect=read), ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.backend.dispatch, "training.log", {"server_id": "one", "task_key": card["key"]})
+            try:
+                self.assertTrue(entered.wait(1))
+                self.backend.dispatch("training.stop", {"server_id": "one"})
+                wait_training(self.backend.training)
+                self.assertFalse(self.backend.training.stopping("one"))
+                with self.assertRaisesRegex(ValueError, "原日志"):
+                    self.backend.dispatch("servers.delete", params)
+            finally:
+                finish.set()
+            self.assertEqual(pending.result(timeout=2)["text"], "fixture")
+        self.assertEqual(self.backend.dispatch("servers.delete", params), {"deleted": "one"})
+
+    def test_confirmed_removal_is_idle_only_atomic_and_preserves_unrelated_data(self):
+        from training_helpers import wait_training
+        self.backend.save_server({"id": "one", "name": "第一台", "ssh_alias": "first", "entry": "autodl-998-1"})
+        self.backend.save_server({"id": "two", "name": "第二台", "ssh_alias": "second"})
+        rows = read_settings(self.backend.server_path)
+        rows[1]["custom_setting"] = "keep"
+        rows[1].pop("internet_url")  # 其他连接的旧格式与未知键应原样保留。
+        write_settings(self.backend.server_path, rows)
+        before = self.backend.server_path.read_bytes()
+        rules = self.backend.local / "training_rules.yaml"
+        rules.write_text("archived: keep\n", encoding="utf-8")
+        confirmed = {"id": "one", "name": "第一台", "ssh_alias": "first"}
+        params = {"server_id": "one", "confirmed": confirmed}
+        for scope in (None, True, {**confirmed, "ssh_alias": "changed"}):
+            with self.subTest(scope=scope), self.assertRaisesRegex(ValueError, "确认"):
+                self.backend.dispatch("servers.delete", {**params, "confirmed": scope})
+        self.backend.training.start("one", 60)
+        with self.assertRaisesRegex(ValueError, "停止"):
+            self.backend.dispatch("servers.delete", params)
+        self.backend.training.stop("one")
+        wait_training(self.backend.training)
+        with patch.dict(self.backend.training.states["one"], busy=True), self.assertRaisesRegex(ValueError, "检查"):
+            self.backend.dispatch("servers.delete", params)
+        with patch.object(self.backend.ai, "generating_for", return_value=True), self.assertRaisesRegex(ValueError, "规则"):
+            self.backend.dispatch("servers.delete", params)
+        with patch("autodl_watcher.desktop_backend.write_settings", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.backend.dispatch("servers.delete", params)
+        self.assertEqual(self.backend.server_path.read_bytes(), before)
+        self.assertIn("one", self.backend.training.states)
+        self.assertEqual(self.backend.dispatch("servers.delete", params), {"deleted": "one"})
+        self.assertEqual(read_settings(self.backend.server_path), [rows[1]])
+        self.assertEqual(rules.read_text(encoding="utf-8"), "archived: keep\n")
+        self.assertNotIn("one", self.backend.training.states)
+        self.assertEqual([s["id"] for s in self.backend.snapshot("settings", section="servers")["servers"]], ["two"])
+
     def test_pin_changes_persist_without_registering_or_resetting_active_training(self):
         original = self.backend.dispatch("servers.save", {"server": {"name": "测试", "ssh_alias": "example"}})
         identifier = original["id"]
@@ -312,6 +405,21 @@ class DesktopBackendTest(unittest.TestCase):
         self.assertGreater(result["characters"], 20000)
         self.assertNotIn("private-value", result["text"])
         self.assertEqual(result["path"], card["log_path"])
+
+    def test_auto_rule_save_failure_pauses_without_a_second_attempt(self):
+        from test_training import snapshot as fixture_sample
+        server = TrainingServer("auto-fixture", "Fixture", "unused")
+        self.backend.training.register(server)
+        state = self.backend.training.states[server.id]
+        state.update(active=True, snapshot=state["tracker"].update(fixture_sample()))
+        ai = self.backend.ai
+        ai.config.update(auto_generate=True, model="fixture")
+        with patch.object(ai, "generate", side_effect=OSError("规则库只读")) as generate:
+            ai.tick()
+            ai.tick()
+        generate.assert_called_once()
+        self.assertIn("规则库只读", ai.store.error)
+        self.assertFalse(ai.busy)
 
     def test_shortcut_uses_the_selected_launcher_environment_and_conda_manager(self):
         manager = self.root / "Conda install" / "conda.exe"

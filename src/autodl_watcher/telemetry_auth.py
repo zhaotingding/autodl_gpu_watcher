@@ -47,8 +47,9 @@ def origin(endpoint):
         raise TelemetryAuthError("GPU 采集地址无效；请填写 HTTP/HTTPS 地址，不要在地址中填写用户名或密码") from None
 
 
-def settings(endpoint, root):
-    _, preferences = _preferences(root)
+def settings(endpoint, root, *, preferences=None):
+    if preferences is None:
+        _, preferences = _preferences(root)
     saved = preferences.get("telemetry", {})
     if not isinstance(saved, dict):
         raise TelemetryAuthError("GPU 采集站设置格式无效")

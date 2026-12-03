@@ -59,6 +59,10 @@ class DesktopAI(AIService):
         self.training = training
         super().__init__(path)
 
+    def generating_for(self, server_id):
+        with self._lock:
+            return bool(self.busy and self._request and self._request.server_id == server_id)
+
     def tick(self):
         for server_id in self.poll():
             self.training.reparse(server_id)
@@ -83,12 +87,15 @@ class DesktopBackend:
         self.root = prepare_application(root or application_root())
         self.local = self.root / ".ui"
         self.local.mkdir(exist_ok=True)
+        self.python = project_python()
+        self._icon = self._read_icon_settings()
         self.config = load_config(default_config_path(self.root))
         self.debug = os.environ.get("AUTODL_DEBUG") == "1"
         self.preference_path = self.local / "preferences.yaml"
         self.preferences = self._read_preferences()
         self.server_path = self.local / "servers.yaml"
         self.servers = load_servers(self.server_path)
+        self._full_log_reads = set()
         self.events = queue.Queue()
         self.training = TrainingService(self.events, check_server_health=True)
         self.ai = DesktopAI(self.local / "ai.yaml", self.training)
@@ -231,10 +238,11 @@ class DesktopBackend:
             self.platform_changed()  # 只提示桌面读取最新内存快照，释放锁后再发送。
 
     def _public_preferences(self):
-        values = {key: self.preferences.get(key) for key in ("user", "poll", "entry", "live", "convert_no_gpu", "ui")}
+        values = {key: self.preferences.get(key) for key in ("user", "poll", "entry", "live", "convert_no_gpu")}
+        values["ui"] = {"theme": "light" if (self.preferences.get("ui") or {}).get("theme") == "light" else "dark"}
         if self.debug:
             values.update(live=False, convert_no_gpu=False)
-        values["telemetry"] = telemetry_auth.settings(self.config.telemetry.endpoint, self.root)
+        values["telemetry"] = telemetry_auth.settings(self.config.telemetry.endpoint, self.root, preferences=self.preferences)
         return values
 
     def _ai_settings(self, refresh=False):
@@ -252,6 +260,9 @@ class DesktopBackend:
         return {"settings": values, "config": values, "has_key": has_key, "key_saved": has_key, "busy": self.ai.busy, "error": error}
 
     def _icon_settings(self):
+        return dict(self._icon)
+
+    def _read_icon_settings(self):
         path, message = Path(__file__).with_name("default.ico"), "使用项目默认图标"
         saved = self.local / "icon.yaml"
         if settings_source(saved).exists():
@@ -288,7 +299,7 @@ class DesktopBackend:
             raise ValueError("未知的桌面视图")
         with self._lock:
             choice = (self.preferences.get("ui") or {}).get("theme", "dark")
-            state = {"app": {"name": "Auto算力与训练调度", "version": __version__, "python": project_python(), "root": str(self.root)},
+            state = {"app": {"name": "Auto算力与训练调度", "version": __version__, "python": self.python, "root": str(self.root)},
                 "theme": choice if choice in {"dark", "light"} else "dark", "session": dict(self.session),
                 "worker": {"job": self.job, "running": self.process is not None, "status": self.status,
                            "login_finishing": self.login_finishing},
@@ -298,7 +309,13 @@ class DesktopBackend:
                 selected = view == "server" and server.id == server_id
                 item = (asdict(server) if view in {None, "settings"} or selected else
                         {"id": server.id, "name": server.name, "pinned": server.pinned})
-                item["status"] = status if selected or view is None else {"active": status["active"]}
+                if selected or view is None:
+                    item["status"] = status
+                elif view == "settings" and section == "servers":
+                    item["status"] = {name: status[name] for name in ("active", "busy", "closing")}
+                    item["status"]["busy"] = status["busy"] or server.id in self._full_log_reads or self.ai.generating_for(server.id)
+                else:
+                    item["status"] = {"active": status["active"]}
                 if selected or view is None:
                     item["health"] = self.training.health(server.id)
                     sample = self.training.snapshot(server.id)
@@ -388,6 +405,27 @@ class DesktopBackend:
                     self.training.register(item)
             return asdict(server)
 
+    def delete_server(self, server_id, confirmed):
+        with self._lock:
+            current = next((item for item in self.servers if item.id == server_id), None)
+            if current is None:
+                raise ValueError("此服务器连接已不存在")
+            scope = {"id": current.id, "name": current.name, "ssh_alias": current.ssh_alias}
+            rows = read_settings(self.server_path)
+            selected = [row for row in rows if row["id"] == server_id]
+            if confirmed != scope or len(selected) != 1 or any(selected[0].get(key) != value for key, value in scope.items()):
+                raise ValueError("请重新确认要删除的服务器名称和 SSH 别名")
+            if self.closing or self.ai.generating_for(server_id):
+                raise ValueError("应用正在退出或此服务器仍有规则请求，请稍后删除")
+            if server_id in self._full_log_reads:
+                raise ValueError("此服务器的原日志读取尚未结束，请稍后删除")
+            # 后台锁覆盖检查、原子保存和解绑，持久化失败时保留当前采集状态。
+            self.training.require_idle(server_id)
+            write_settings(self.server_path, [row for row in rows if row["id"] != server_id])
+            self.training.states.pop(server_id)
+            self.servers = [item for item in self.servers if item.id != server_id]
+            return {"deleted": server_id}
+
     def _monitor_plan(self, params):
         validate_telemetry_endpoint(self.config.telemetry.endpoint)
         values = {**self.preferences, **params}
@@ -456,6 +494,7 @@ class DesktopBackend:
         destination.parent.mkdir(exist_ok=True)
         destination.write_bytes(data)
         write_settings(self.local / "icon.yaml", {"file": destination.relative_to(self.local).as_posix()})
+        self._icon = self._read_icon_settings()
         self.icon_changed = True
         return {"path": str(destination), "message": message}
 
@@ -491,6 +530,8 @@ class DesktopBackend:
             return self.save_server(params.get("server", params))
         if method == "servers.pin":
             return self.save_server({"id": params["server_id"], "pinned": params["pinned"]})
+        if method == "servers.delete":
+            return self.delete_server(params["server_id"], params.get("confirmed"))
         if method in {"monitor.start", "monitor.refresh", "login.start"}:
             with self._lock:
                 if self.closing:
@@ -543,11 +584,18 @@ class DesktopBackend:
                             "characters": len(source), "estimated_tokens": (len(source) + 3) // 4, "card": card,
                             "full": False, "note": card.get("details_note") or "最近采样的原文片段，停止或断连后保留上次采样内容"}
                 server_id, card = self._card(params)
+                if server_id in self._full_log_reads:
+                    raise ValueError("此服务器已有原日志读取，请稍后重试")
                 job = self.training.prepare_log_read(server_id, card)
-            log = job()  # 同一个已认证SSH的受控全文读取，不持应用状态锁。
-            source = excerpt(log["content"])
-            return {"text": source, "source": source, "path": log["path"], "size": log.get("size"),
-                    "characters": len(source), "estimated_tokens": (len(source) + 3) // 4, "card": card, "full": True}
+                self._full_log_reads.add(server_id)
+            try:
+                log = job()  # 同一个已认证SSH的受控全文读取，不持应用状态锁。
+                source = excerpt(log["content"])
+                return {"text": source, "source": source, "path": log["path"], "size": log.get("size"),
+                        "characters": len(source), "estimated_tokens": (len(source) + 3) // 4, "card": card, "full": True}
+            finally:
+                with self._lock:
+                    self._full_log_reads.remove(server_id)
         if method == "network.snapshot":
             return self._network_snapshot()
         if method == "ai.settings":
@@ -599,6 +647,7 @@ class DesktopBackend:
         if method == "icon.reset":
             with self._lock:
                 write_settings(self.local / "icon.yaml", {"file": None})
+                self._icon = self._read_icon_settings()
                 self.icon_changed = True
                 return self._icon_settings()
         if method == "icon.shortcut":
