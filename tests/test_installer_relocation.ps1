@@ -16,7 +16,7 @@ $envNames = @('AUTODL_RELOCATION_OLD_DIRECTORY', 'AUTODL_RELOCATION_NEW_DIRECTOR
 $previousEnv = @{}
 foreach ($name in $envNames) { $previousEnv[$name] = [Environment]::GetEnvironmentVariable($name) }
 
-function Assert-Validation([string]$Old, [string]$New, [string]$Command, [string]$Expected, [bool]$Repair = $false) {
+function Assert-Validation([string]$Old, [string]$New, [string]$Command, [string]$Expected, [bool]$Repair = $false, [string]$Mode = '') {
     # 使用真实 Windows PowerShell 解析参数和退出码，避免依赖测试调用者的版本。
     $env:AUTODL_RELOCATION_OLD_DIRECTORY = $Old
     $env:AUTODL_RELOCATION_NEW_DIRECTORY = $New
@@ -26,6 +26,7 @@ function Assert-Validation([string]$Old, [string]$New, [string]$Command, [string
     if (Test-Path -LiteralPath $errorFile) { Remove-Item -LiteralPath $errorFile }
     $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $helper, '-FromEnvironment')
     if ($Repair) { $arguments += '-Repair' }
+    if ($Mode) { $arguments += $Mode }
     & powershell.exe @arguments
     $exitCode = $LASTEXITCODE
     if (-not $Expected) {
@@ -95,6 +96,10 @@ try {
     $profile = Join-Path $scratch '保留资料'
     $preference = Join-Path $testProfileFolder 'profile-path.yaml'
     [IO.File]::WriteAllText($preference, (ConvertTo-Json $profile), [Text.UTF8Encoding]::new($false))
+    Assert-Validation '' $new '' '' $false '-CheckTarget'
+    Assert-Validation '' (Join-Path $profile '新程序') '' '个人资料目录分开' $false '-CheckTarget'
+    [IO.File]::WriteAllText($preference, $profile, [Text.UTF8Encoding]::new($false))
+    Assert-Validation '' (Join-Path $profile '新程序') '' '个人资料目录分开' $false '-CheckTarget'
     Assert-Validation $old (Join-Path $profile '子目录') $uninstallCommand '个人资料目录分开'
     Assert-Validation $old (Join-Path $profile 'installed') $uninstallCommand '个人资料目录分开'
     Assert-Validation $old (Join-Path $env:LOCALAPPDATA 'autodl-watcher/profile') $uninstallCommand '个人资料目录分开'
@@ -103,6 +108,7 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $project 'src/autodl_watcher'), (Join-Path $project 'installer') | Out-Null
     New-Item -ItemType File -Path (Join-Path $project 'src/autodl_watcher/__init__.py') | Out-Null
     [IO.File]::WriteAllText($preference, (ConvertTo-Json $project), [Text.UTF8Encoding]::new($false))
+    Assert-Validation '' $installed '' '' $false '-CheckTarget'
     Assert-Validation $old $installed $uninstallCommand ''
     Assert-Validation $old $project $uninstallCommand '个人资料目录分开'
     Assert-Validation $old (Join-Path $project '.ui/installed') $uninstallCommand '个人资料目录分开'
@@ -135,13 +141,25 @@ try {
 using System.Reflection;
 [assembly: AssemblyProduct("Auto算力与训练调度（更新验收）")]
 [assembly: AssemblyTitle("Auto算力与训练调度（更新验收）")]
-public static class RepairFixture { public static void Main() {} }
+public static class RepairFixture { public static void Main() { System.Threading.Thread.Sleep(60000); } }
 '@, [Text.UTF8Encoding]::new($true))
     $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     & $compiler '/nologo' '/target:winexe' ('/out:' + $fixtureExe) $fixtureSource
     if ($LASTEXITCODE -ne 0) { throw '修复目录PE样本编译失败' }
     Write-RepairArchive
     Assert-Validation $repair $repair '' '' $true
+    $testProcess = Start-Process -FilePath $fixtureExe -WindowStyle Hidden -PassThru
+    try {
+        Assert-Validation '' (Join-Path $scratch '修复') '' '' $false '-CheckRunning'
+        Assert-Validation $repair $repair '' '原程序仍在运行' $true
+        $repairUninstaller = Join-Path $repair "Uninstall $exeName"
+        New-Item -ItemType File -Path $repairUninstaller | Out-Null
+        Assert-Validation $repair (Join-Path $scratch '迁移进行中') ('"' + $repairUninstaller + '"') '原程序仍在运行'
+        Remove-Item -LiteralPath $repairUninstaller
+    } finally {
+        if (-not $testProcess.HasExited) { $testProcess.Kill(); $testProcess.WaitForExit() }
+        $testProcess.Dispose()
+    }
     if (Test-Path -LiteralPath (Join-Path $repair "Uninstall $exeName")) { throw '修复样本不应依赖原卸载器' }
     Assert-Validation $repair (Join-Path $scratch '其他位置') '' '同一个原程序目录' $true
     Assert-Validation $old $old '' '原程序或卸载器不完整' $true

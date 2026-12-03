@@ -19,6 +19,7 @@ const { values: options } = parseArgs({ options: {
 } })
 const test = Boolean(options['test-feed'])
 const preview = Boolean(options['local-preview'])
+process.env.AUTODL_NSIS_LOCAL_PREVIEW = preview ? '1' : '0'
 if (preview && (test || options['test-version'])) throw new Error('本地安装验收与双版本更新验收请分别构建。')
 const signed = !test && !preview
 if (!signed) {
@@ -58,7 +59,6 @@ const icon = path.join(root, 'src', 'autodl_watcher', 'default.ico')
 let electronDist
 if (options['electron-zip']) {
   electronDist = path.resolve(options['electron-zip'])
-  if (fs.statSync(electronDist).isFile()) electronDist = path.dirname(electronDist)
 }
 
 // 正式包要求发布者签名，本地验收使用明确标记的产物及独立测试身份。
@@ -83,11 +83,15 @@ const config = {
     { from: backend, to: 'backend' },
     { from: path.join(root, 'src', 'autodl_watcher', 'defaults.yaml'), to: 'config.yaml' },
     { from: icon, to: 'assets/app-icon.ico' },
-    { from: path.join(root, 'README.md'), to: 'README.md' },
+    { from: path.join(root, 'docs'), to: 'docs', filter: ['使用说明.md', '邮件通知配置.md', 'Clash定向直连提示词.md'] },
   ],
   publish: preview ? null : publish,
-  ...(publicPem ? { afterPack: ({ appOutDir }) =>
-    fs.writeFileSync(path.join(appOutDir, 'resources', 'update-public.pem'), publicPem) } : {}),
+  afterPack({ appOutDir }) {
+    const resources = path.join(appOutDir, 'resources')
+    const guide = fs.readFileSync(path.join(installer, 'installed-help.md'), 'utf8')
+    fs.writeFileSync(path.join(resources, 'README.md'), guide.replaceAll('](../docs/', '](docs/'))
+    if (publicPem) fs.writeFileSync(path.join(resources, 'update-public.pem'), publicPem)
+  },
   npmRebuild: false,
   forceCodeSigning: signed,
   win: { icon, verifyUpdateCodeSignature: signed },
@@ -95,6 +99,8 @@ const config = {
     include: path.join(installer, 'installer.nsh'),
     oneClick: false,
     perMachine: false,
+    allowElevation: false,
+    packElevateHelper: false,
     deleteAppDataOnUninstall: false,
     artifactName: preview ? 'autodl-setup-project-${version}-${arch}-unsigned.exe'
       : test ? 'autodl-update-test-${version}-${arch}.exe' : 'autodl-setup-${version}-${arch}.exe',

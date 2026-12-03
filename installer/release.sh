@@ -58,7 +58,9 @@ if [[ $mode == --test-build && -e installer/dist/test/$2/latest.yml.sig ]]; then
   fail "该测试版本已有签名产物，请选用新测试版本。"
 fi
 if [[ $mode != --sign-only ]]; then
-  conda_bin=$(cygpath -u "${CONDA_EXE:-$(type -P conda.exe || true)}")
+  conda_source="${CONDA_EXE:-$(type -P conda.exe || true)}"
+  [[ -n $conda_source ]] || fail '找不到 conda.exe，请设置 CONDA_EXE。'
+  conda_bin=$(cygpath -u "$conda_source")
   [[ -x $conda_bin ]] || fail '找不到 conda.exe，请设置 CONDA_EXE。'
   run=("$conda_bin" run -n "${AUTODL_CONDA_ENV:-auto-gpu}" --no-capture-output)
   # 已安装且与锁文件匹配时直接复用运行时，避免每次清空开发依赖。
@@ -72,11 +74,9 @@ process.exitCode = fs.existsSync(local) && isDeepStrictEqual(JSON.parse(fs.readF
   && Object.keys(lock).every(dir => fs.existsSync('desktop/' + dir + '/package.json')) ? 0 : 1;
 JS
   then
-    branded=desktop/node_modules/electron/dist/autodl-watcher-desktop.exe
-    restore=0; [[ ! -f $branded ]] || restore=1
     npm ci --prefix desktop --include=dev --no-audit --no-fund
-    if (( restore )); then npm run setup-runtime --prefix desktop; fi
   fi
+  [[ -f desktop/node_modules/electron/dist/autodl-watcher-desktop.exe ]] || npm run setup-runtime --prefix desktop
   "${run[@]}" python -s installer/build_backend.py
   args=()
   [[ $mode != --local-preview ]] || args+=(--local-preview)

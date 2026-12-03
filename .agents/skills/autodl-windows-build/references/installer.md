@@ -6,7 +6,9 @@
 - desktop/main.cjs同时检查app.isPackaged与autodlInstalled元数据。程序资源取resourcesPath，个人资料由installer/installed-profile.cjs选择；后台检查可执行文件、资源根、资料根及实际模块来源。冻结程序调用外部程序前恢复Windows DLL查找路径。
 - NSIS使用交互目录页，带真实浏览按钮。覆盖预填原路径，用户改路径时预检旧卸载登记、目标写权限、空目录、资料重叠和联接，确认后移除旧程序，失败停止迁移。仅源码资料根直属installed/可作为程序专用子目录。
 - 目录页进入和确认时读取当前HKCU安装位置。已有本应用非空目录可通过主程序PE与asar元数据核验，调用`validate-relocation.ps1 -Repair`原位修复，原卸载器和登记可以缺失。资料、目录联接和写权限检查继续生效。`verify_installer.ps1 -RepairRegistrationCase`使登记整个安装阶段缺失并核对安装器重建登记，`-ExplorerLaunch`核对实际Explorer父进程；`-RefreshRegistrationCase`只覆盖离页前恢复登记后的重读。
-- 维护者可选源码根目录下的 `installed/` 作为本机程序目录。安装器接受使用者自选位置；公共构建不写死维护者目录。默认新资料根为LOCALAPPDATA/autodl-watcher/profile，旧wheel根、记住的资料选择和可确认的源码资料可原地复用。安装包origin仅在来源确为源码installer子树时用于自动识别。
+- 默认资料目录为 `%LOCALAPPDATA%/autodl-watcher/profile`。优先使用记住的个人资料或已有 wheel 资料。历史资料位置缺失时由用户重新浏览选择或确认默认目录。源码来源识别限本地预览或已识别的源码根直属 `installed/`，处理后清除来源文件。
+- 迁移与修复核对原目录内的实际进程，目录比较使用物理路径及分隔边界。程序和资料双向分离；源码根的直属 `installed/` 是保留原地开发资料的特例。
+- 已下载后仍可检查更新版本。安装前核对缓存文件大小与摘要；安装失败清除坏缓存再重试。自动重开沿用普通用户的桌面会话。
 - 手动完成页以--autodl-open-setup打开基础设置，可调主题、填现有API密钥或跳过。更新重启--updated进入原工作台。安装、更新和卸载保护config.local.yaml、.ui、runtime及系统凭据。恢复旧偏好可能恢复电源或自动AI选项，用户开始相关任务前须明确其状态。
 - 源码与local-preview不启用公开更新。正式源配置为zhaotingding/autodl_gpu_watcher GitHub Releases，正式构建要求签名及publisher身份。本地未签名验收使用--local-preview，双版本使用独立appId和127.0.0.1源；本地测试不能证明正式签名和公开发布可用。
 - 更新启动10秒后检查，之后每6小时复查。autoDownload=false、autoInstallOnAppQuit=false，用户决定下载安装。正常退出与未保存编辑处理完成后才quitAndInstall。校验失败保留旧应用，重试使用已明确的状态。

@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
-const { installedProfile } = require('../installer/installed-profile.cjs')
+const { installedProfile, recoverProfile } = require('../installer/installed-profile.cjs')
 
 function fixture(t) {
   // 每项测试单独使用合成资料根，不读取当前用户资料。
@@ -42,7 +42,7 @@ function fixture(t) {
 
   // NSIS 写入的是 UTF-16LE 程序目录来源，路径可能含中文或空格。
   const recordOrigin = dir => write(path.join(resources, 'installer-origin.txt'), Buffer.from(dir, 'utf16le'))
-  const open = (testBuild = false) => installedProfile({ getPath: () => localAppData }, testBuild, resources)
+  const open = (testBuild = false, preview = true) => installedProfile({ getPath: () => localAppData }, testBuild, resources, preview)
   return { resourceRoot: root, write, repository, recordOrigin, open, defaultRoot }
 }
 
@@ -83,7 +83,7 @@ test('显式资料根和已有资料选择优先于安装包来源及默认资�
   assert.equal(fs.readFileSync(path.join(defaultRoot, '.ui', 'ai_usage.sqlite3'), 'utf8'), 'default history')
 })
 
-for (const file of ['.ui/preferences.yaml', 'config.local.yaml', '.ui/ai_usage.sqlite3']) {
+for (const file of ['.ui/preferences.yaml', 'config.local.yaml', '.ui/ai_usage.sqlite3', '.ui/ai.yaml', '.ui/servers.json', 'runtime/browser_profile/Default/Preferences']) {
   test(`默认资料目录中的 ${file} 优先于源码目录`, t => {
     const { repository, recordOrigin, write, open, defaultRoot } = fixture(t)
     const { repo, installerFolder } = repository()
@@ -192,4 +192,47 @@ test('保存的资料指针损坏时报告错误并保留原文件', t => {
   write(selection, '[invalid pointer')
   assert.throws(() => open(), /无法读取已选择的资料目录/)
   assert.equal(fs.readFileSync(selection, 'utf8'), '[invalid pointer')
+})
+
+test('正式安装忽略并清除旧安装器保存的下载来源', t => {
+  const { resourceRoot, repository, recordOrigin, write, open, defaultRoot } = fixture(t)
+  const { repo, installerFolder } = repository()
+  write(path.join(repo, '.ui/ai.yaml'), 'auto_generate: true')
+  recordOrigin(installerFolder)
+  assert.equal(open(false, false).root, defaultRoot)
+  assert.equal(fs.existsSync(path.join(resourceRoot, 'installed/resources/installer-origin.txt')), false)
+})
+
+test('迁移后的资料可重新选择，默认位置和取消都有明确结果', async t => {
+  const { resourceRoot, write, open, defaultRoot } = fixture(t)
+  const selection = path.join(resourceRoot, 'LocalAppData/autodl-watcher/profile-path.yaml')
+  const missing = path.join(resourceRoot, 'gone')
+  const moved = path.join(resourceRoot, "搬迁后的 user's data")
+  write(path.join(moved, '.ui/servers.json'), '[]')
+  for (const pointer of [JSON.stringify(moved), moved, "'" + moved.replaceAll("'", "''") + "'"]) {
+    write(selection, pointer)
+    assert.equal(open().root, moved)
+  }
+  write(selection, missing)
+  let failure
+  assert.throws(() => open(), error => { failure = error; return error.code === 'AUTODL_PROFILE_MISSING' })
+  for (const [response, expected] of [[0, moved], [1, defaultRoot], [2, null]]) {
+    const dialog = { showMessageBox: async options => { assert.ok(options.detail.includes(missing)); return { response } },
+      showOpenDialog: async () => ({ canceled: false, filePaths: [moved] }) }
+    assert.equal(await recoverProfile(failure, dialog), expected)
+    assert.equal(fs.readFileSync(selection, 'utf8'), missing)
+  }
+  process.argv.push('--autodl-data-root', moved)
+  open().saveSelection()
+  assert.equal(JSON.parse(fs.readFileSync(selection, 'utf8')), moved)
+})
+
+test('任意资料祖先均拒绝，仅源码项目的直属 installed 可放行', t => {
+  const { resourceRoot, write, open } = fixture(t)
+  write(path.join(resourceRoot, 'config.yaml'))
+  process.argv.push('--autodl-data-root', resourceRoot)
+  assert.throws(() => open(), /程序安装目录之外/)
+  write(path.join(resourceRoot, 'src/autodl_watcher/__init__.py'))
+  write(path.join(resourceRoot, 'installer/build-installer.mjs'))
+  assert.equal(open().root, resourceRoot)
 })

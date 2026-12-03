@@ -13,9 +13,11 @@ New-Item -ItemType File -Path (Join-Path $scratch 'autodl-update-test.exe') | Ou
 New-Item -ItemType File -Path (Join-Path $scratch 'Uninstall autodl-update-test.exe') | Out-Null
 $global:AutodlUninstallTestLaunches = 0
 $global:AutodlUninstallTestRunning = $false
+$global:AutodlUninstallBackend = $null
 function Get-ChildItem { [pscustomobject]@{ PSPath = 'fixture' } }
 function Get-ItemProperty { $global:AutodlUninstallTestEntry }
 function Get-Process { if ($global:AutodlUninstallTestRunning) { [pscustomobject]@{ Id = 123 } } }
+function Get-CimInstance { if ($global:AutodlUninstallBackend) { [pscustomobject]@{ ExecutablePath = $global:AutodlUninstallBackend } } }
 function Start-Process {
     param($FilePath, $ArgumentList, $WindowStyle, [switch]$Wait, [switch]$PassThru)
     if ($FilePath -ne (Join-Path $scratch 'Uninstall autodl-update-test.exe') -or
@@ -42,6 +44,9 @@ try {
     $global:AutodlUninstallTestRunning = $true
     Expect-Rejection { & $target -TestBuild -Confirm:$false }
     $global:AutodlUninstallTestRunning = $false
+    $global:AutodlUninstallBackend = Join-Path $scratch 'resources/backend/autodl-backend.exe'
+    Expect-Rejection { & $target -TestBuild -Confirm:$false }
+    $global:AutodlUninstallBackend = Join-Path ($scratch + '-other') 'resources/backend/autodl-backend.exe'
     & $target -TestBuild -Confirm:$false
     if ($global:AutodlUninstallTestLaunches -ne 1) { throw '合法目标未调用一次' }
     '卸载入口：预览、产品隔离、路径和参数校验、同名进程保护及合法调用通过。'

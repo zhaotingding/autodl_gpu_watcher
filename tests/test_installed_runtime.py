@@ -63,6 +63,43 @@ class InstalledRuntimeTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "随包运行时"):
                 launcher.check_environment()
 
+    def test_profile_cannot_enclose_program_except_project_installed_directory(self):
+        with patch.dict(os.environ, AUTODL_APP_ROOT=str(self.root)):
+            with self.assertRaisesRegex(RuntimeError, "资料目录"):
+                launcher.check_environment()
+            (self.root / "src/autodl_watcher").mkdir(parents=True)
+            (self.root / "src/autodl_watcher/__init__.py").touch()
+            (self.root / "installer").mkdir()
+            resources = self.root / "installed/resources"
+            with patch.dict(os.environ, AUTODL_PROGRAM_RESOURCES=str(resources)), \
+                 patch.object(sys, "executable", str(resources / "backend/autodl-backend.exe")):
+                self.assertEqual(launcher.check_environment()["environment"], "installed")
+
+    def test_bundled_children_drop_foreign_conda_tls_node_and_python_startup(self):
+        inherited = {key: 'foreign' for key in ('CONDA_PREFIX', 'CONDA_DEFAULT_ENV', 'CONDA_EXE', 'VIRTUAL_ENV',
+                     'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'NODE_OPTIONS', 'ELECTRON_RUN_AS_NODE',
+                     'PLAYWRIGHT_BROWSERS_PATH', 'PYTHONSTARTUP', 'PYTHONINSPECT')}
+        with patch.dict(os.environ, inherited):
+            child = launcher.child_environment(self.profile)
+        self.assertFalse(inherited.keys() & child.keys())
+        self.assertEqual(child['AUTODL_APP_ROOT'], str(self.profile))
+
+    def test_frozen_entry_cleans_environment_before_business_checks(self):
+        import runpy
+        entry = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'installer/backend_entry.py'))['main']
+        if os.name == 'nt':
+            self.stack.enter_context(patch("ctypes.windll.kernel32.SetDllDirectoryW", return_value=1))
+        seen = []
+        def check():
+            seen.append([key for key in ('SSL_CERT_FILE', 'NODE_OPTIONS', 'CONDA_PREFIX') if key in os.environ])
+            return {}
+        with patch.dict(os.environ, SSL_CERT_FILE="foreign", NODE_OPTIONS="foreign", CONDA_PREFIX="foreign"), \
+             patch.object(sys, "argv", ["autodl-backend", "check-environment"]), \
+             patch.object(launcher, "check_installed_environment", side_effect=check), \
+             patch("sys.stdout", io.StringIO()):
+            entry()
+        self.assertEqual(seen, [[]])
+
     def test_profile_cannot_default_into_program_or_use_relative_root(self):
         with patch.dict(os.environ, AUTODL_APP_ROOT=str(self.resources.parent / "personal")):
             with self.assertRaisesRegex(RuntimeError, "资料目录"):

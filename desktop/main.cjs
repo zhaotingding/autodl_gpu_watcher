@@ -9,12 +9,12 @@ const installed = app.isPackaged && metadata.autodlInstalled === true
 const updated = process.argv.includes('--updated')
 const installerRoot = path.join(__dirname, installed ? 'installer' : '../installer')
 const { createUpdates } = require(path.join(installerRoot, 'update.cjs'))
-const { installedProfile } = require(path.join(installerRoot, 'installed-profile.cjs'))
+const { installedProfile, recoverProfile } = require(path.join(installerRoot, 'installed-profile.cjs'))
 const projectRoot = installed ? process.resourcesPath : path.dirname(__dirname)
 let profile
 let profileError
 if (installed) {
-  try { profile = installedProfile(app, metadata.autodlLocalUpdateTest === true, projectRoot) }
+  try { profile = installedProfile(app, metadata.autodlLocalUpdateTest === true, projectRoot, metadata.autodlLocalPreview === true) }
   catch (error) { profileError = error }
 }
 const dataRoot = path.resolve(profile?.root || process.env.AUTODL_APP_ROOT || projectRoot)
@@ -30,7 +30,7 @@ const methods = new Set([
 ])
 const resources = new Set(['index.html', 'renderer.js', 'styles.css'])
 
-app.setName('Auto算力与训练调度')
+app.setName(metadata.autodlLocalUpdateTest ? 'Auto算力与训练调度（更新验收）' : 'Auto算力与训练调度')
 if (!profileError) app.setPath('userData', path.join(dataRoot, '.ui', 'electron'))
 protocol.registerSchemesAsPrivileged([{ scheme: 'autogpu', privileges: {
   standard: true, secure: true, supportFetchAPI: true,
@@ -41,6 +41,7 @@ let child
 let serial = 0
 let closing = false
 let shutdown = false
+let quitting = false
 let selectedIcon = null
 let selectedShortcut = null
 let backendFailure = ''
@@ -83,7 +84,7 @@ function popupMenu(name, position) {
       { label: updates?.status().version ? '更新并重启到 ' + updates.status().version : '更新并重启',
         enabled: updates?.status().canInstall === true, click: () => emit('request-update', {}) },
       { type: 'separator' },
-      { label: '使用说明', click: () => { void shell.openPath(path.join(projectRoot, 'README.md')) } },
+      { label: '使用说明', click: () => { void shell.openPath(path.join(projectRoot, 'docs', '使用说明.md')) } },
       { label: '关于 Auto算力与训练调度', click: () => {
         void dialog.showMessageBox(window, { type: 'info', title: '关于', message: 'Auto算力与训练调度',
           detail: '版本 ' + applicationVersion + '\nElectron界面 · Python监控后台' })
@@ -135,6 +136,9 @@ function startBackend() {
   delete environment.PYTHONHOME
   delete environment.PYTHONPATH
   if (installed) {
+    for (const key of Object.keys(environment)) {
+      if (/^(?:CONDA_.*|_CE_CONDA|_CE_M|VIRTUAL_ENV|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|NODE_OPTIONS|ELECTRON_RUN_AS_NODE|PLAYWRIGHT_BROWSERS_PATH|PYTHONSTARTUP|PYTHONINSPECT)$/i.test(key)) delete environment[key]
+    }
     environment.AUTODL_PROGRAM_RESOURCES = projectRoot
     environment.AUTODL_INSTALLED_EXE = process.execPath
     delete environment.AUTODL_PYTHON
@@ -240,6 +244,7 @@ async function requestClose() {
 }
 
 async function restoreBackend() {
+  if (quitting || !window || window.isDestroyed()) return
   shutdown = closing = false
   try {
     startBackend()
@@ -347,6 +352,18 @@ if (!app.requestSingleInstanceLock()) {
     window.focus()
   })
   app.whenReady().then(async () => {
+    if (profileError?.code === 'AUTODL_PROFILE_MISSING') {
+      const selected = await recoverProfile(profileError, dialog)
+      if (selected) {
+        const args = process.argv.slice(1)
+        const old = args.indexOf('--autodl-data-root')
+        if (old >= 0) args.splice(old, 2)
+        // Electron 会话路径和单实例锁须在 ready 前设置，选定后从新资料根启动。
+        app.relaunch({ args: [...args, '--autodl-data-root', selected] })
+      }
+      app.exit(0)
+      return
+    }
     if (profileError) throw profileError
     session.defaultSession.setSpellCheckerEnabled(false)
     // Chromium仍会初始化词典下载器，将它限定到本地404路径，避免访问默认CDN。
@@ -359,7 +376,7 @@ if (!app.requestSingleInstanceLock()) {
     })
     session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
     Menu.setApplicationMenu(null)
-    app.setAppUserModelId('AutoDL.GPUWatcher')
+    app.setAppUserModelId(metadata.autodlLocalUpdateTest ? 'autodl.desktop.update-test' : 'autodl.desktop')
     startBackend()
     const state = desktopSnapshot(await backend('snapshot', { view: 'shell' }))
     if (installed) profile.saveSelection()  // 资料选择只在后台成功启动后写一次，轮询快照不写磁盘。
@@ -413,6 +430,7 @@ if (!app.requestSingleInstanceLock()) {
     dialog.showErrorBox('Auto算力与训练调度启动失败', error.message)
     app.exit(1)
   })
+  app.on('before-quit', () => { quitting = true })
   app.on('window-all-closed', () => app.quit())
   app.on('will-quit', () => { for (const timer of updateTimers) clearTimeout(timer) })
 }

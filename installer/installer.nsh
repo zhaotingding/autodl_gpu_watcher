@@ -1,13 +1,75 @@
+!define AUTODL_RELOCATION_SCRIPT "${__FILEDIR__}\validate-relocation.ps1"
+
+; 在安装与卸载两种模板中用相同的物理路径检查，路径通过进程环境传递。
+!macro AutodlGuard MODE DIRECTORY
+  Push $0
+  Push $1
+  Push $4
+  InitPluginsDir
+  File /oname=$PLUGINSDIR\validate-relocation.ps1 "${AUTODL_RELOCATION_SCRIPT}"
+  Delete "$PLUGINSDIR\relocation-error.txt"
+  StrCpy $4 "${DIRECTORY}"
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AUTODL_RELOCATION_NEW_DIRECTORY", w r4) i .r0'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AUTODL_RELOCATION_EXECUTABLE_NAME", w "${PRODUCT_FILENAME}.exe") i .r1'
+  ${If} $0 != 0
+  ${AndIf} $1 != 0
+    nsExec::Exec /TIMEOUT=15000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\validate-relocation.ps1" -FromEnvironment ${MODE}'
+    Pop $0
+  ${Else}
+    StrCpy $0 "error"
+  ${EndIf}
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AUTODL_RELOCATION_NEW_DIRECTORY", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AUTODL_RELOCATION_EXECUTABLE_NAME", p 0)'
+  ${If} $0 != "0"
+    StrCpy $1 ""
+    ClearErrors
+    FileOpen $0 "$PLUGINSDIR\relocation-error.txt" r
+    ${IfNot} ${Errors}
+      FileReadUTF16LE $0 $1
+      FileClose $0
+    ${EndIf}
+    ${If} $1 == ""
+      StrCpy $1 "无法核验程序目录或运行进程，操作已停止。"
+    ${EndIf}
+    MessageBox MB_OK|MB_ICONSTOP "$1" /SD IDOK
+    Pop $4
+    Pop $1
+    Pop $0
+    ${If} ${Silent}
+      SetErrorLevel 1
+      Quit
+    ${EndIf}
+    Abort
+  ${EndIf}
+  Pop $4
+  Pop $1
+  Pop $0
+!macroend
+
+!macro customCheckAppRunning
+  !ifndef BUILD_UNINSTALLER
+    ${If} $AutodlRelocating == "1"
+      ; 离开目录页至安装开始之间，原程序可能被重新打开。
+      !insertmacro AutodlGuard "-CheckRunning" "$AutodlRegisteredInstallDir"
+    ${EndIf}
+  !endif
+  !insertmacro AutodlGuard "-CheckRunning -ProductOnly" "$INSTDIR"
+!macroend
+
 !ifndef BUILD_UNINSTALLER
   ; 自定义 include 在模板载入前编译，下面的函数需先引入条件与路径宏。
   !include LogicLib.nsh
   !include FileFunc.nsh
 
-  !define AUTODL_RELOCATION_SCRIPT "${__FILEDIR__}\validate-relocation.ps1"
   Var AutodlRegisteredInstallDir
   Var AutodlRelocating
 
   !macro customInit
+    ${If} ${UAC_IsAdmin}
+      MessageBox MB_OK|MB_ICONSTOP "请用当前用户的普通权限启动安装程序，保留相同的资料和凭据身份。" /SD IDOK
+      SetErrorLevel 1
+      Quit
+    ${EndIf}
     ; 检查实际安装记录，默认沿用原目录。手动安装可在目录页确认迁移。
     StrCpy $AutodlRelocating "0"
     ReadRegStr $0 HKLM "${INSTALL_REGISTRY_KEY}" InstallLocation
@@ -175,6 +237,7 @@
     ${EndIf}
     !insertmacro AutodlCheckProfilePath "$LocalAppData\autodl-watcher"
     !insertmacro AutodlCheckProfilePath "$LocalAppData\autodl-watcher-update-test"
+    !insertmacro AutodlGuard "-CheckTarget" "$INSTDIR"
     Return
 
     autodlProtectedLocation:
@@ -315,6 +378,7 @@
   !macroend
 
   !macro customInstall
+    !if "$%AUTODL_NSIS_LOCAL_PREVIEW%" == "1"
     ${IfNot} ${Silent}
     ${AndIfNot} ${isUpdated}
       ; 首次启动可以用安装包的来源定位同仓库旧资料，安装阶段不访问资料。
@@ -326,12 +390,13 @@
       ${EndIf}
       ClearErrors
     ${EndIf}
+    !endif
     ${If} ${isUpdated}
     ${AndIf} ${Silent}
     ${AndIfNot} ${isForceRun}
       ; 交互安装由完成页重开，带 --force-run 的静默安装由模板重开。
       SetOutPath "$INSTDIR"
-      Exec '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" --updated'
+      ${StdUtils.ExecShellAsUser} $0 "$INSTDIR\${APP_EXECUTABLE_FILENAME}" "open" "--updated"
     ${EndIf}
   !macroend
 !endif

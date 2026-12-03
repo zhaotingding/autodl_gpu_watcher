@@ -8,24 +8,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from autodl_watcher.launcher import check_environment
+from autodl_watcher.launcher import check_environment, child_environment
 
 
 def main():
     check_environment()
     build = ROOT / "installer/dist/backend-build"
     build.mkdir(parents=True, exist_ok=True)
-    command = [sys.executable, "-s", "-m", "PyInstaller", "--noconfirm", "--onedir", "--console",
+    # --clean 重算分析，onedir 的 COLLECT 只替换本构建拥有的后台输出。
+    command = [sys.executable, "-s", "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--console",
         "--name", "autodl-backend", "--distpath", str(ROOT / "installer/dist/backend"),
         "--workpath", str(build / "build"), "--specpath", str(build), "--paths", str(ROOT / "src"),
         "--collect-data", "playwright", "--collect-data", "autodl_watcher",
         "--add-data", str(ROOT / "src/autodl_watcher/remote_probe.py") + ";autodl_watcher"]
-    # 默认Electron后台使用无界面发现模块，旧Tk兼容界面仍在开发源码中维护。
-    for module in ("tkinter", "autodl_watcher.gui", "autodl_watcher.theme", "autodl_watcher.app_icon",
-                   "autodl_watcher.training_ui", "autodl_watcher.training_ai_ui", "autodl_watcher.settings_ui"):
-        command.extend(("--exclude-module", module))
+    command.extend(("--exclude-module", "tkinter"))
     command.append(str(ROOT / "installer/backend_entry.py"))
-    subprocess.run(command, cwd=ROOT, check=True)
+    subprocess.run(command, cwd=ROOT, env=child_environment(ROOT), check=True)
     print("安装版后台已生成 " + str(ROOT / "installer/dist/backend/autodl-backend"))
 
 

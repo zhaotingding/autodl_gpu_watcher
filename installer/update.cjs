@@ -1,3 +1,20 @@
+const fs = require('node:fs')
+const { createHash } = require('node:crypto')
+
+async function verifiedFile(path, expected) {
+  if (!path) return false
+  try {
+    const stat = await fs.promises.stat(path)
+    if (!stat.isFile() || stat.size !== expected.size) return false
+    const hash = createHash('sha512')
+    for await (const chunk of fs.createReadStream(path)) hash.update(chunk)
+    return hash.digest('base64') === expected.sha512
+  } catch (error) {
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
 function createUpdates(updater, { notify, requestClose, restoreBackend, unavailableMessage } = {}) {
   let state = {
     phase: updater ? 'idle' : 'unavailable',
@@ -6,8 +23,9 @@ function createUpdates(updater, { notify, requestClose, restoreBackend, unavaila
     canInstall: false,
     message: updater ? '可检查是否有新版本。' : unavailableMessage || '源码版请通过仓库更新。自动更新适用于安装版。',
   }
-  let downloaded = false
-  let expectedSize
+  let downloaded = null
+  let expected
+  let clearPending = Promise.resolve()
   let handedOff = false
   const status = () => state
   const set = (phase, message, details = {}) => {
@@ -23,6 +41,9 @@ function createUpdates(updater, { notify, requestClose, restoreBackend, unavaila
   const failInstall = error => {
     if (!handedOff) return
     handedOff = false
+    downloaded = null
+    // electron-updater 会在同一进程内复用旧文件。失败时同时丢弃其 pending 缓存。
+    clearPending = Promise.resolve(updater.downloadedUpdateHelper?.clear()).catch(error => error)
     failed(error, '未能启动更新安装。可以稍后重试。', { canInstall: true })
     restoreBackend()
   }
@@ -42,16 +63,25 @@ function createUpdates(updater, { notify, requestClose, restoreBackend, unavaila
   }
 
   async function check() {
-    if (!updater || busy() || downloaded) return state
+    if (!updater || busy()) return state
+    const previousVersion = state.version
     set('checking', '正在检查公开发布版本…', { version: '', canInstall: false })
     try {
       const result = await updater.checkForUpdates()
       const next = result?.updateInfo?.version
       if (!result) return set('error', '当前安装版未启用更新检查。', { version: '' })
       if (result?.isUpdateAvailable && next && !next.split('+')[0].includes('-')) {
-        expectedSize = result.updateInfo.files?.[0]?.size
+        const file = result.updateInfo.files?.[0]
+        if (!Number.isSafeInteger(file?.size) || file.size <= 0 || !file.sha512) throw new Error('更新清单缺少安装包大小或摘要')
+        if (downloaded && previousVersion === next && expected?.sha512 === file.sha512 && expected.size === file.size) {
+          return set('ready', '安装包已下载，可以更新并重启。', { version: next, canInstall: true })
+        }
+        downloaded = null
+        expected = file
         return set('available', '发现可用的正式版。', { version: next, canInstall: true })
       }
+      downloaded = null
+      expected = undefined
       return set('current', '当前已是最新正式版。', { version: '' })
     } catch (error) {
       const messages = {
@@ -68,18 +98,24 @@ function createUpdates(updater, { notify, requestClose, restoreBackend, unavaila
 
   async function updateAndRestart() {
     if (!updater || !state.canInstall || busy()) return state
-    if (!downloaded) {
-      set('downloading', '正在准备下载安装包…', { canInstall: false })
-      try {
-        // electron-updater 验证发布清单的摘要，并按安装包配置检查签名。
-        const paths = await updater.downloadUpdate()
-        if (expectedSize && (await require('node:fs/promises').stat(paths[0])).size !== expectedSize) {
-          throw new Error('安装包大小与已验签的清单不符')
+    set('downloading', '正在校验或下载安装包…', { canInstall: false })
+    try {
+      const clearError = await clearPending
+      if (clearError) throw clearError
+      if (!(await verifiedFile(downloaded, expected))) {
+        if (downloaded) await updater.downloadedUpdateHelper?.clear()
+        downloaded = null
+        const [path] = await updater.downloadUpdate() // 更新器继续负责发布者签名核对。
+        if (!(await verifiedFile(path, expected))) {
+          await updater.downloadedUpdateHelper?.clear()
+          throw new Error('安装包大小或摘要与已验签的清单不符')
         }
-      } catch (error) {
-        return failed(error, '下载或校验失败。可以稍后重试。', { canInstall: true })
+        downloaded = path
       }
-      downloaded = true
+    } catch (error) {
+      downloaded = null
+      clearPending = Promise.resolve()
+      return failed(error, '下载或校验失败。可以稍后重试。', { canInstall: true })
     }
     set('restarting', '校验已完成，正在准备安全退出并安装…', { canInstall: false })
     if (!requestClose()) cancelRestart('安装包已下载。请在当前操作完成后重试。')

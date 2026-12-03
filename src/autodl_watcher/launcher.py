@@ -43,8 +43,11 @@ def check_installed_environment() -> dict:
     if not Path(os.environ.get("AUTODL_APP_ROOT", "")).is_absolute():
         raise RuntimeError("安装版后台需要个人资料目录的绝对路径")
     root = application_root().resolve()
-    if root.is_relative_to(resources.parent.resolve()):
-        raise RuntimeError("个人资料目录须位于安装程序目录之外")
+    program = resources.parent.resolve()
+    project_install = (program == root / "installed" and (root / "src/autodl_watcher/__init__.py").is_file()
+                       and (root / "installer").is_dir())
+    if root.is_relative_to(program) or (program.is_relative_to(root) and not project_install):
+        raise RuntimeError("个人资料目录须与程序目录分开")
     bundle = Path(sys._MEIPASS).resolve()
     if not Path(__file__).resolve().is_relative_to(bundle):
         raise RuntimeError("业务模块未从随包运行时加载")
@@ -70,8 +73,19 @@ def project_python() -> str:
     return str(executable)
 
 
+def clear_installed_overrides(env):
+    """安装版进程及子进程均使用随包解释器、证书和 Node 驱动。"""
+    for key in tuple(env):
+        if re.fullmatch(r"CONDA_.*|_CE_CONDA|_CE_M|VIRTUAL_ENV|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|"
+                        r"NODE_OPTIONS|ELECTRON_RUN_AS_NODE|PLAYWRIGHT_BROWSERS_PATH|PYTHONSTARTUP|PYTHONINSPECT|"
+                        r"PYTHONHOME|PYTHONPATH", key, re.I):
+            del env[key]
+
+
 def child_environment(root: Path | None = None) -> dict[str, str]:
     env = os.environ.copy()
+    if installed_runtime():
+        clear_installed_overrides(env)
     env.pop("PYTHONHOME", None)  # 防止继承全局Python的标准库位置。
     env.pop("PYTHONPATH", None)
     checkout = source_root()

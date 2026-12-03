@@ -4,7 +4,10 @@
     [string]$ExecutableName,
     [string]$UninstallCommand,
     [switch]$FromEnvironment,
-    [switch]$Repair
+    [switch]$Repair,
+    [switch]$CheckTarget,
+    [switch]$CheckRunning,
+    [switch]$ProductOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,6 +54,68 @@ function Test-Overlap([string]$Left, [string]$Right) {
         $Right.StartsWith($Left + '\', $comparison)
 }
 
+function Assert-ProfileSeparation([object[]]$Locations, [string]$ProfileName) {
+    # 程序卸载器会移除整个原程序目录。默认根和已记住的资料根都要保护。
+    if (-not $env:LOCALAPPDATA) { throw '无法确认当前用户的资料位置。' }
+    $protected = foreach ($name in @('autodl-watcher', 'autodl-watcher-update-test')) {
+        @{ Path = (Join-Path $env:LOCALAPPDATA $name); AllowProjectInstall = $false }
+    }
+    $selectionFile = Join-Path (Join-Path $env:LOCALAPPDATA $profileName) 'profile-path.yaml'
+    if (Test-Path -LiteralPath $selectionFile) {
+        try {
+            $value = [IO.File]::ReadAllText($selectionFile).Trim()
+            if ($value.StartsWith('"')) { $selected = ConvertFrom-Json -InputObject $value }
+            elseif ($value.StartsWith("'") -and $value.EndsWith("'") -and $value.Length -ge 2) {
+                $selected = $value.Substring(1, $value.Length - 2).Replace("''", "'")
+            } else { $selected = $value }
+        }
+        catch { throw '无法读取已保存的资料位置，已停止迁移。' }
+        if ($selected -isnot [string]) { throw '已保存的资料位置无效，已停止迁移。' }
+        $protected += @{ Path = $selected; AllowProjectInstall = $true }
+    }
+    foreach ($folder in $protected) {
+        $profile = Get-CheckedLocation $folder.Path '个人资料目录'
+        $allowed = $null
+        # 原资料根就是源码项目时，可把程序放在其专用子目录。卸载只处理 installed/。
+        if ($folder.AllowProjectInstall -and
+            (Test-Path -LiteralPath (Join-Path $profile.Full 'src/autodl_watcher/__init__.py') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $profile.Full 'installer') -PathType Container)) {
+            $allowed = $profile.Key + '\installed'
+        }
+        foreach ($program in $Locations) {
+            if (-not $program.Key.Equals($allowed, [StringComparison]::OrdinalIgnoreCase) -and
+                (Test-Overlap $program.Key $profile.Key)) {
+                throw '原目录和新目录都必须与个人资料目录分开。'
+            }
+        }
+    }
+}
+
+function Assert-NoRunningProgram($Location, [bool]$OnlyProduct) {
+    # CIM 返回 32/64 位进程的镜像路径。只比较实际物理目录及其子目录，不按名称终止进程。
+    $comparison = [StringComparison]::OrdinalIgnoreCase
+    $directories = @{}
+    $query = @{ ClassName = 'Win32_Process'; Property = @('Name', 'ExecutablePath'); ErrorAction = 'Stop' }
+    if ($OnlyProduct) { $query.Filter = "Name='$ExecutableName' OR Name='autodl-backend.exe'" }
+    foreach ($process in Get-CimInstance @query) {
+        if (-not $process.ExecutablePath) { continue }
+        $directory = [IO.Path]::GetDirectoryName($process.ExecutablePath)
+        if (-not $directories.ContainsKey($directory)) {
+            try { $key = [AutodlRelocationLocation]::ForDirectory($directory).TrimEnd('\') }
+            catch {
+                # 外部受保护或刚退出的进程可能无法解析；已定位到目标目录时保留拒绝结果。
+                if ($directory.Equals($Location.Full, $comparison) -or $directory.StartsWith($Location.Full + '\', $comparison)) { throw }
+                $key = ''
+            }
+            $directories[$directory] = $key
+        }
+        $key = $directories[$directory]
+        if ($key.Equals($Location.Key, $comparison) -or $key.StartsWith($Location.Key + '\', $comparison)) {
+            throw '原程序仍在运行，请先正常退出 Auto算力与训练调度 后再继续。'
+        }
+    }
+}
+
 function Get-InstalledPackage([string]$Archive) {
     # 只读asar中的package.json，沿用Electron asar的Pickle头和文件偏移格式。
     $stream = [IO.File]::OpenRead($Archive)
@@ -83,7 +148,7 @@ try {
         'autodl-update-test.exe' { 'autodl-watcher-update-test' }
         default { throw '无法识别现有安装的产品身份。' }
     }
-    if (-not $Repair) {
+    if (-not ($Repair -or $CheckTarget -or $CheckRunning)) {
         if ($UninstallCommand -notmatch '^"([^"\r\n]+)"(?:\s+/currentuser)?\s*$') {
             throw '原卸载登记无效，无法安全迁移。'
         }
@@ -118,8 +183,17 @@ public static class AutodlRelocationLocation {
 }
 '@
 
-    $old = Get-CheckedLocation $OldDirectory '原程序目录'
     $new = Get-CheckedLocation $NewDirectory '新程序目录'
+    if ($CheckTarget) {
+        if ($new.Full -eq [IO.Path]::GetPathRoot($NewDirectory).TrimEnd('\')) { throw '不能使用磁盘根目录。' }
+        Assert-ProfileSeparation @($new) $profileName
+        exit 0
+    }
+    if ($CheckRunning) {
+        Assert-NoRunningProgram $new ([bool]$ProductOnly)
+        exit 0
+    }
+    $old = Get-CheckedLocation $OldDirectory '原程序目录'
     if ($Repair) {
         if (-not $old.Key.Equals($new.Key, [StringComparison]::OrdinalIgnoreCase)) { throw '修复安装必须使用同一个原程序目录。' }
     } elseif (Test-Overlap $old.Key $new.Key) { throw '新程序目录必须与原程序目录分开。' }
@@ -129,6 +203,7 @@ public static class AutodlRelocationLocation {
         throw '不能使用磁盘根目录。'
     }
 
+    Assert-NoRunningProgram $old $false
     $expectedUninstaller = Join-Path $old.Full "Uninstall $ExecutableName"
     if (-not $Repair -and -not $registeredUninstaller.Equals($expectedUninstaller, [StringComparison]::OrdinalIgnoreCase)) {
         throw '原卸载登记与原程序目录不一致。'
@@ -174,34 +249,7 @@ public static class AutodlRelocationLocation {
         }
     }
 
-    # 程序卸载器会移除整个原程序目录。默认根和已记住的资料根都要保护。
-    if (-not $env:LOCALAPPDATA) { throw '无法确认当前用户的资料位置。' }
-    $protected = foreach ($name in @('autodl-watcher', 'autodl-watcher-update-test')) {
-        @{ Path = (Join-Path $env:LOCALAPPDATA $name); AllowProjectInstall = $false }
-    }
-    $selectionFile = Join-Path (Join-Path $env:LOCALAPPDATA $profileName) 'profile-path.yaml'
-    if (Test-Path -LiteralPath $selectionFile) {
-        try { $selected = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($selectionFile)) }
-        catch { throw '无法读取已保存的资料位置，已停止迁移。' }
-        if ($selected -isnot [string]) { throw '已保存的资料位置无效，已停止迁移。' }
-        $protected += @{ Path = $selected; AllowProjectInstall = $true }
-    }
-    foreach ($folder in $protected) {
-        $profile = Get-CheckedLocation $folder.Path '个人资料目录'
-        $allowed = $null
-        # 原资料根就是源码项目时，可把程序放在其专用子目录。卸载只处理 installed/。
-        if ($folder.AllowProjectInstall -and
-            (Test-Path -LiteralPath (Join-Path $profile.Full 'src/autodl_watcher/__init__.py') -PathType Leaf) -and
-            (Test-Path -LiteralPath (Join-Path $profile.Full 'installer') -PathType Container)) {
-            $allowed = $profile.Key + '\installed'
-        }
-        foreach ($program in $old, $new) {
-            if (-not $program.Key.Equals($allowed, [StringComparison]::OrdinalIgnoreCase) -and
-                (Test-Overlap $program.Key $profile.Key)) {
-                throw '原目录和新目录都必须与个人资料目录分开。'
-            }
-        }
-    }
+    Assert-ProfileSeparation @($old, $new) $profileName
 
     if (-not $Repair -and (Test-Path -LiteralPath $new.Full)) {
         if (Get-ChildItem -LiteralPath $new.Full -Force | Select-Object -First 1) {

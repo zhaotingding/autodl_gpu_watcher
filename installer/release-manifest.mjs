@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import { gunzipSync } from 'node:zlib'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { parseArgs } from 'node:util'
@@ -50,7 +51,19 @@ if (values['verify-published'] !== undefined) {
   if (info.version !== version) throw new Error('公开清单与本次 Release 标签不一致。')
   const url = feed.assetURL(feed.releaseRoot, version, info.files[0])
   await checkBytes((await download(url)).body, info.files[0])
-  console.log('公开清单、版本化下载地址和安装包校验通过：' + url)
+  // blockmap 是第四个发行附件，也按已验签版本定位并实际下载。
+  const blockmap = await download(new URL(url.href + '.blockmap'))
+  let blocks
+  try { blocks = JSON.parse(gunzipSync(Buffer.from(await blockmap.arrayBuffer()))) }
+  catch (error) { throw new Error('公开安装包 blockmap 无法解压解析。', { cause: error }) }
+  const [map] = blocks.files || []
+  if (String(blocks.version) !== '2' || blocks.files?.length !== 1 || map?.offset !== 0 ||
+      !Array.isArray(map.sizes) || !Array.isArray(map.checksums) || map.sizes.length !== map.checksums.length ||
+      !map.sizes.every(size => Number.isSafeInteger(size) && size > 0) ||
+      map.sizes.reduce((total, size) => total + size, 0) !== info.files[0].size) {
+    throw new Error('公开安装包 blockmap 与已签清单中的安装包大小不符。')
+  }
+  console.log('公开清单、签名、安装包和 blockmap 核对通过：' + url)
 } else {
   const manifestPath = path.join(output, 'latest.yml')
   const raw = fs.readFileSync(manifestPath)

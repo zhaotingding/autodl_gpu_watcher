@@ -429,7 +429,8 @@ async function run() {
       await evaluate("state.snapshot.theme='light'; applyTheme('light'); state.renderingKey=''; render()")
       await capture('network-light.png')
     }
-    await evaluate("window.watcher.invoke('desktop.close')")
+    // 窗口可能先于最后一次 CDP 应答销毁；实际退出和退出码在下方分别断言。
+    await Promise.race([windowClosed, evaluate("window.watcher.invoke('desktop.close')")])
     await beforeTimeout(windowClosed, 10000, '窗口关闭后桌面调试连接仍在运行。')
     await beforeTimeout(exited, launcherMode ? 60000 : 10000, '关闭后启动进程仍未退出。')
     assert.equal(processHandle.exitCode, 0)

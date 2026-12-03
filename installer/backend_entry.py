@@ -18,9 +18,10 @@ def main():
             stream.reconfigure(encoding="utf-8")
 
     # 业务模块来自同一随包集合；先加载本地扩展，再恢复外部OpenSSH/Edge的DLL查找路径。
+    from autodl_watcher.launcher import check_installed_environment, clear_installed_overrides
+    clear_installed_overrides(os.environ)
     from autodl_watcher import desktop_backend, discovery, exe_icon, login
     from autodl_watcher.main import main as monitor
-    from autodl_watcher.launcher import check_installed_environment
 
     environment = check_installed_environment()
     if os.name == "nt" and not ctypes.windll.kernel32.SetDllDirectoryW(None):

@@ -37,6 +37,10 @@ if ($PSCmdlet.ShouldProcess("$productName $($entry.DisplayVersion) [$installRoot
     if (Get-Process -Name $processName -ErrorAction SilentlyContinue) {
         throw "还有 $executableName 正在运行。请正常退出同名应用后再卸载。"
     }
+    $prefix = $installRoot.TrimEnd('\') + '\'
+    $backend = Get-CimInstance Win32_Process -Filter "Name='autodl-backend.exe'" -Property ExecutablePath |
+        Where-Object { $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) }
+    if ($backend) { throw '本安装目录下的后台仍在运行，请先正常退出再卸载。' }
     $result = Start-Process -FilePath $uninstaller -ArgumentList '/S', '/currentuser' -WindowStyle Hidden -Wait -PassThru
     if ($result.ExitCode -ne 0) { throw "卸载器退出码：$($result.ExitCode)" }
 }
