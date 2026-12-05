@@ -136,6 +136,7 @@ function startBackend() {
   if (process.argv.includes('--debug')) environment.AUTODL_DEBUG = '1'
   delete environment.PYTHONHOME
   delete environment.PYTHONPATH
+  delete environment.AUTODL_SOURCE_OWNER
   if (installed) {
     for (const key of Object.keys(environment)) {
       if (/^(?:CONDA_.*|_CE_CONDA|_CE_M|VIRTUAL_ENV|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|NODE_OPTIONS|ELECTRON_RUN_AS_NODE|PLAYWRIGHT_BROWSERS_PATH|PYTHONSTARTUP|PYTHONINSPECT)$/i.test(key)) delete environment[key]
@@ -319,7 +320,7 @@ async function invoke(event, method, params) {
     if (!['dark', 'light'].includes(params.theme)) throw new Error('主题参数无效。')
     nativeTheme.themeSource = params.theme
     window.setBackgroundColor(params.theme === 'light' ? '#fafafa' : '#1b1b1b')
-    window.setTitleBarOverlay(titleBar(params.theme))
+    if (process.platform !== 'darwin') window.setTitleBarOverlay(titleBar(params.theme))
     return true
   }
   if (method === 'desktop.menu') return popupMenu(params.menu, params)
@@ -344,7 +345,7 @@ async function invoke(event, method, params) {
   }
   const result = await backend(method, params)
   if (method === 'snapshot') return desktopSnapshot(result)
-  if ((method === 'icon.import' || method === 'icon.reset') && result?.path) window.setIcon(result.path)
+  if (process.platform !== 'darwin' && (method === 'icon.import' || method === 'icon.reset') && result?.path) window.setIcon(result.path)
   return result
 }
 
@@ -364,15 +365,20 @@ async function chooseFile(event, options) {
   return selectedIcon
 }
 
+function revealWindow() {
+  if (window.isMinimized()) window.restore()
+  window.show()
+  window.focus()
+}
+
 if (!app.requestSingleInstanceLock()) {
-  // 未取得单实例锁的进程尚无窗口或后台，直接退出以免继续初始化共享缓存。
-  app.exit(0)
+  // Electron 会把通知旧实例和资料锁错误都报告为 false。源码启动器分别核实窗口与失败。
+  app.exit(!installed && process.env.AUTODL_SOURCE_OWNER === '1' ? 73 : 0)
 } else {
+  let activationPending = false
   app.on('second-instance', () => {
-    if (!window || window.isDestroyed()) return
-    if (window.isMinimized()) window.restore()
-    window.show() // 先让已有窗口可见，单独 focus 无法唤回隐藏的窗口。
-    window.focus()
+    if (!window) activationPending = true
+    else if (!window.isDestroyed()) revealWindow()
   })
   app.whenReady().then(async () => {
     if (profileError?.code === 'AUTODL_PROFILE_MISSING') {
@@ -401,20 +407,19 @@ if (!app.requestSingleInstanceLock()) {
     Menu.setApplicationMenu(null)
     app.setAppUserModelId(metadata.autodlLocalUpdateTest ? 'autodl.desktop.update-test' : 'autodl.desktop')
     startBackend()
-    const state = desktopSnapshot(await backend('snapshot', { view: 'shell' }))
-    if (installed) profile.saveSelection()  // 资料选择只在后台成功启动后写一次，轮询快照不写磁盘。
-    applicationVersion = state.app.version
-    nativeTheme.themeSource = state.theme === 'light' ? 'light' : 'dark'
+    // 先显示正在启动的桌面；业务就绪后再应用已保存的主题、图标和资料选择。
+    nativeTheme.themeSource = 'dark'
     window = new BrowserWindow({ title: 'Auto算力与训练调度', width: 1440, height: 900,
-      minWidth: 860, minHeight: 660, icon: state.icon?.path || path.join(projectRoot, installed ? 'assets/app-icon.ico' : 'src/autodl_watcher/default.ico'),
-      backgroundColor: state.theme === 'light' ? '#fafafa' : '#1b1b1b',
-      titleBarStyle: 'hidden', titleBarOverlay: titleBar(state.theme),
-      // 后台已返回主题和图标，此时直接显示。首帧延迟不能挡住用户打开窗口。
+      minWidth: 860, minHeight: 660, icon: path.join(projectRoot, installed ? 'assets/app-icon.ico' : 'src/autodl_watcher/default.ico'),
+      backgroundColor: '#1b1b1b',
+      titleBarStyle: 'hidden', titleBarOverlay: titleBar('dark'),
       show: true,
       // 禁用Chromium拼写检查，避免为模型ID、日志和代码输入自动下载英语词典。
       webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false,
         spellcheck: false },
     })
+    if (activationPending) revealWindow()
+    if (process.env.AUTODL_SOURCE_OWNER === '1') console.info('[启动] Electron PID %d · 窗口已创建 +%dms', process.pid, Math.round(process.uptime() * 1000))
     const updater = installed && metadata.autodlLocalPreview !== true && process.platform === 'win32'
       ? require('electron-updater').autoUpdater : null
     if (updater) {
@@ -442,9 +447,23 @@ if (!app.requestSingleInstanceLock()) {
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     window.webContents.on('will-navigate', event => event.preventDefault())
     window.on('close', event => handleClose(event, child, closing, shutdown, requestClose))
-    await window.loadURL(entry)
+    await Promise.all([window.loadURL(entry), backend('snapshot', { view: 'shell' }).then(raw => {
+      if (shutdown || window.isDestroyed()) return
+      const state = desktopSnapshot(raw)
+      if (installed) profile.saveSelection()
+      applicationVersion = state.app.version
+      const theme = state.theme === 'light' ? 'light' : 'dark'
+      nativeTheme.themeSource = theme
+      window.setBackgroundColor(theme === 'light' ? '#fafafa' : '#1b1b1b')
+      if (process.platform !== 'darwin') {
+        window.setTitleBarOverlay(titleBar(theme))
+        if (state.icon?.path) window.setIcon(state.icon.path)
+      }
+      if (process.env.AUTODL_SOURCE_OWNER === '1') console.info('[启动] Electron PID %d · 后台已就绪 +%dms', process.pid, Math.round(process.uptime() * 1000))
+    })])
     if (!window.isDestroyed() && !window.isMinimized() && !window.isVisible()) window.show()
   }).catch(error => {
+    if (shutdown || (quitting && window?.isDestroyed())) return
     child?.stdin.end()
     if (child && child.exitCode === null) child.kill()
     dialog.showErrorBox('Auto算力与训练调度启动失败', error.message)

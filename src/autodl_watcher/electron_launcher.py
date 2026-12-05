@@ -8,6 +8,13 @@ import sys
 from .paths import source_root
 
 
+if os.name == "nt":
+    from .windows_activation import launch_or_activate as _run_desktop
+else:
+    def _run_desktop(command, **options):
+        return subprocess.run(command, check=False, **options).returncode
+
+
 def launch(arguments=()):
     from .launcher import child_environment, project_python
 
@@ -27,8 +34,8 @@ def launch(arguments=()):
     environment.update(AUTODL_PYTHON=project_python(), PYTHONIOENCODING="utf-8")
     environment.pop("ELECTRON_RUN_AS_NODE", None)
     # Electron拥有窗口，Python后台与已有采集worker共用明确的项目解释器。
-    result = subprocess.run([str(executable), str(desktop), *arguments], cwd=checkout,
-                            env=environment, stdout=sys.stdout, stderr=sys.stderr, check=False)
-    if result.returncode:
-        raise RuntimeError(f"Electron界面退出，状态码{result.returncode}，请查看.ui/startup.log。")
-    return result.returncode
+    command = [str(executable), str(desktop), *arguments]
+    code = _run_desktop(command, cwd=checkout, env=environment, stdout=sys.stdout, stderr=sys.stderr)
+    if code:
+        raise RuntimeError(f"Electron界面退出，状态码{code}，请查看.ui/startup.log。")
+    return code

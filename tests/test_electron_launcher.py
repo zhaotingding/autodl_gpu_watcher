@@ -1,7 +1,6 @@
 """Electron源码入口共用已选解释器，缺失依赖须给出安装指引。"""
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,7 +21,7 @@ class ElectronLauncherTest(unittest.TestCase):
                  patch.object(electron_launcher.sys, "platform", "win32"), \
                  patch.object(launcher, "project_python", return_value="C:/project-env/python.exe"), \
                  patch.dict(os.environ, {"AUTODL_APP_ROOT": str(data), "PYTHONHOME": "foreign", "ELECTRON_RUN_AS_NODE": "1"}), \
-                 patch.object(electron_launcher.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+                 patch.object(electron_launcher, "_run_desktop", return_value=0) as run:
                 self.assertEqual(electron_launcher.launch(["--debug"]), 0)
             command = run.call_args.args[0]
             self.assertEqual(command, [str(runtime), str(checkout / "desktop"), "--debug"])
@@ -41,7 +40,7 @@ class ElectronLauncherTest(unittest.TestCase):
             stock_runtime.touch()
             with patch.object(electron_launcher, "source_root", return_value=checkout), \
                  patch.object(electron_launcher.sys, "platform", "win32"), \
-                 patch.object(electron_launcher.subprocess, "run") as run:
+                 patch.object(electron_launcher, "_run_desktop") as run:
                 with self.assertRaisesRegex(RuntimeError, "npm.cmd run setup-runtime --prefix desktop"):
                     electron_launcher.launch()
                 run.assert_not_called()
@@ -54,6 +53,6 @@ class ElectronLauncherTest(unittest.TestCase):
             runtime.touch()
             with patch.object(electron_launcher, "source_root", return_value=checkout), \
                  patch.object(electron_launcher.sys, "platform", "win32"), \
-                 patch.object(electron_launcher.subprocess, "run", return_value=subprocess.CompletedProcess([], 3)):
+                 patch.object(electron_launcher, "_run_desktop", return_value=3):
                 with self.assertRaisesRegex(RuntimeError, "状态码3"):
                     electron_launcher.launch()

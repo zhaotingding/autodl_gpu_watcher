@@ -34,6 +34,7 @@ def main(stage_only=False, icon=None):  # 保留旧参数兼容；所有构建�
     staged = folder / "launcher"
     command = [sys.executable, "-s", "-m", "PyInstaller", "--noconfirm", "--clean",
                "--onefile", "--noconsole", "--noupx", "--name", "AutoDLWatcher",
+               "--paths", str(ROOT / "src"),
                "--distpath", str(staged), "--workpath", str(folder / "launcher-work"),
                "--specpath", str(folder), "--version-file", str(version_path),
                "--icon", str(icon_path or ROOT / "src/autodl_watcher/default.ico"),

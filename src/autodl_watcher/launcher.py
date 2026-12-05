@@ -167,6 +167,28 @@ def _version() -> bool:
     return True
 
 
+def _startup_stream(path):
+    if os.name != "nt":
+        return path.open("a", encoding="utf-8")
+    import msvcrt
+    from ctypes import wintypes
+    # Chromium 也直接写继承的句柄。让 Windows 在每次写入时追加，另一启动请求的日志才不会被旧文件偏移覆盖。
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    handle = create(str(path), 0x4, 0x3, None, 4, 0x80, None)  # FILE_APPEND_DATA, share read/write, OPEN_ALWAYS
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+    except OSError:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+        raise
+    return os.fdopen(fd, "w", encoding="utf-8", buffering=1)
+
+
 def gui_main(*, root: Path | None = None) -> None:
     """使用项目环境启动 Electron 桌面。"""
     if "--check-environment" in sys.argv[1:]:
@@ -186,6 +208,11 @@ def gui_main(*, root: Path | None = None) -> None:
     previous_root = os.environ.get("AUTODL_APP_ROOT")
     try:
         preflight = os.environ.pop("AUTODL_PREFLIGHT_PYTHON", "")
+        if os.name == "nt" and not sys.argv[1:] and (checkout := source_root()) is not None:
+            from .windows_activation import activate_running
+            _source_environment()
+            if activate_running(checkout, root):
+                return  # 旧轻量 EXE 也能通过源码入口唤回已验证的窗口。
         if preflight and Path(preflight).resolve() == Path(sys.executable).resolve():
             _source_environment()  # 仍核对项目环境身份；依赖导入已由同一解释器检查。
         else:
@@ -197,7 +224,7 @@ def gui_main(*, root: Path | None = None) -> None:
                 log_path.replace(log_path.with_suffix(".log.1"))
         except (FileNotFoundError, PermissionError):
             pass  # 首次启动、另一个入口已轮转或仍持有日志，继续正常打开或唤回。
-        with log_path.open("a", encoding="utf-8") as log:
+        with _startup_stream(log_path) as log:
             sys.stdout = sys.stderr = log  # GUI 的后台采样另有独立管道。
             try:
                 os.environ["AUTODL_APP_ROOT"] = str(root)

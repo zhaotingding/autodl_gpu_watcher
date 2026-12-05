@@ -82,12 +82,13 @@ async function run() {
     argumentsList = ['-NoProfile', '-NonInteractive', '-Command',
       "$ErrorActionPreference='Stop'; $p=Start-Process -FilePath $env:AUTODL_TEST_LAUNCHER -ArgumentList $env:AUTODL_TEST_ARGS -WorkingDirectory $env:AUTODL_APP_ROOT -Wait -PassThru; exit $p.ExitCode"]
   }
-  const processHandle = spawn(executable, argumentsList, {
+  // 两次 EXE 启动在第一个窗口可见前发起；哪一份先取得同资料目录的启动权都应成立。
+  const launches = Array.from({ length:launcherMode ? 2 : 1 }, () => spawn(executable, argumentsList, {
     cwd: root, env, windowsHide: launcherMode, stdio: ['ignore', 'ignore', 'pipe'],
-  })
+  }))
   let diagnostic = ''
-  processHandle.stderr.setEncoding('utf8').on('data', value => { diagnostic = (diagnostic + value).slice(-3000) })
-  const exited = new Promise(resolve => processHandle.once('exit', resolve))
+  for (const proc of launches) proc.stderr.setEncoding('utf8').on('data', value => { diagnostic = (diagnostic + value).slice(-3000) })
+  const exited = Promise.all(launches.map(proc => new Promise(resolve => proc.once('exit', resolve))))
   let socket
   let evaluate
   let send
@@ -95,7 +96,7 @@ async function run() {
   let succeeded = false
   try {
     const port = await wait(async () => {
-      if (processHandle.exitCode !== null) {
+      if (launches.every(proc => proc.exitCode !== null)) {
         throw new Error('桌面入口启动失败：' + diagnostic)
       }
       const value = await fs.readFile(path.join(isolated, '.ui', 'electron', 'DevToolsActivePort'), 'utf8').catch(() => '')
@@ -531,7 +532,12 @@ async function run() {
     await Promise.race([windowClosed, evaluate("window.watcher.invoke('desktop.close')")])
     await beforeTimeout(windowClosed, 10000, '窗口关闭后桌面调试连接仍在运行。')
     await beforeTimeout(exited, launcherMode ? 60000 : 10000, '关闭后启动进程仍未退出。')
-    assert.equal(processHandle.exitCode, 0)
+    for (const proc of launches) assert.equal(proc.exitCode, 0)
+    if (launcherMode && process.platform === 'win32') {
+      const log = await fs.readFile(path.join(isolated,'.ui','startup.log'),'utf8')
+      assert.equal([...log.matchAll(/^\[启动\] Electron PID \d+ · \d{4}-/gm)].length, 1, '连点 EXE 应只创建一个 Electron 主进程')
+      assert.doesNotMatch(log, /Electron界面退出，状态码/)
+    }
     const trace = await wait(async () => {
       try { return JSON.parse(await fs.readFile(networkLog, 'utf8')) } catch { return null }
     }, 'Electron退出后网络日志未完整保存。')
@@ -540,10 +546,10 @@ async function run() {
     succeeded = true
     console.log((launcherMode ? '轻量EXE' : sourceMode ? '默认源码' : 'Electron') + '入口、真实窗口、preload隔离、Python IPC、YAML保存、服务器固定、网络快照及正常退出通过。')
   } finally {
-    if (processHandle.exitCode === null || socket?.readyState === WebSocket.OPEN) {
+    if (launches.some(proc => proc.exitCode === null) || socket?.readyState === WebSocket.OPEN) {
       if (evaluate) await evaluate("window.watcher.invoke('desktop.close')").catch(() => {})
       await Promise.race([exited, pause(5000)])
-      if (processHandle.exitCode === null) processHandle.kill()  // 只回收本测试创建的窗口，后台由EOF收尾。
+      for (const proc of launches) if (proc.exitCode === null) proc.kill()  // 仅回收本测试创建的进程。
     }
     socket?.close()
     for (const junction of junctions) {

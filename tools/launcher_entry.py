@@ -57,8 +57,16 @@ def launch_environment(root, name, manager):
 
 
 def start(arguments=None):
-    name, manager, forwarded = selected_environment(sys.argv[1:] if arguments is None else arguments)
     root = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
+    args = sys.argv[1:] if arguments is None else arguments
+    if not args and os.name == "nt" and getattr(sys, "frozen", False):
+        from autodl_watcher.windows_activation import activate_running
+        try:
+            if activate_running(root, os.environ.get("AUTODL_APP_ROOT") or root):
+                return  # 热启动可直接唤回，无需再次创建 Conda 或 Electron 进程。
+        except RuntimeError as exc:
+            raise LaunchError(str(exc)) from exc
+    name, manager, forwarded = selected_environment(args)
     entry = root / "tools/gui_entry.py"
     if not entry.is_file() or not (root / "src/autodl_watcher").is_dir():
         raise LaunchError("未找到项目源码；请将AutoDLWatcher.exe放在包含src和tools的仓库根目录。")
