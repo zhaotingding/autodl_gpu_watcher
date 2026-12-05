@@ -249,12 +249,14 @@ async function run() {
     await evaluate("document.querySelector('[data-settings=servers]').click()")
     await wait(() => evaluate("!!document.querySelector('#server-form')"), '服务器设置未打开。')
     assert.equal(await evaluate("document.querySelector('#server-internet-url').value"), 'https://github.com/')
-    await evaluate("(() => { document.querySelector('#server-name').value='隔离服务器'; document.querySelector('#server-alias').value='example-fixture'; document.querySelector('#server-internet-url').value='https://pypi.org/'; document.querySelector('#server-nas-path').value='/mnt/fixture'; document.querySelector('#server-pinned').checked=true; document.querySelector('#server-form').requestSubmit(); })()")
+    assert.equal(await evaluate("document.querySelector('#server-internet-proxy').value"), '')
+    await evaluate("(() => { document.querySelector('#server-name').value='隔离服务器'; document.querySelector('#server-alias').value='example-fixture'; document.querySelector('#server-internet-url').value='https://pypi.org/'; document.querySelector('#server-internet-proxy').value='http://127.0.0.1:47890'; document.querySelector('#server-nas-path').value='/mnt/fixture'; document.querySelector('#server-pinned').checked=true; document.querySelector('#server-form').requestSubmit(); })()")
     await wait(() => evaluate("window.watcher.invoke('snapshot').then(s=>s.servers.length===1 && s.servers[0].pinned)"), '服务器表单未保存。')
     const server = (await evaluate("window.watcher.invoke('snapshot')")).servers[0]
     assert.ok(server.id)
     assert.equal(server.nas_path, '/mnt/fixture')
     assert.equal(server.internet_url, 'https://pypi.org/')
+    assert.equal(server.internet_proxy, 'http://127.0.0.1:47890')
     assert.match(await fs.readFile(path.join(isolated, '.ui/servers.yaml'), 'utf8'), /internet_url: https:\/\/pypi\.org\//)
     state = await evaluate("window.watcher.invoke('snapshot')")
     assert.equal(state.servers.length, 1)
@@ -280,6 +282,7 @@ async function run() {
     assert.match(cardViews[4], /0.000002/)
     assert.match(await evaluate("document.querySelector('[data-health=nas]').textContent"), /待检查/)
     assert.equal(await evaluate("document.querySelector('[data-health=internet] .health-target').textContent"), 'https://pypi.org/')
+    assert.equal(await evaluate("document.querySelector('[data-health=proxy] .health-target').textContent"), server.internet_proxy)
     assert.equal(await evaluate("document.querySelector('[data-action=training-health-report]').disabled"), true)
     const trainingView = await evaluate(`(() => {
       const server=structuredClone(selectedServer())
@@ -443,11 +446,12 @@ async function run() {
         server.name='隔离服务器 · 合成展示'
         server.pinned=true
         server.status={active:true,busy:false,closing:false,interval:120,samples:18,attempts:1,last_sample_at:now}
-        const health = {checked_at:now,ssh_alias:'example-fixture',internet_url:server.internet_url,nas_path:'/mnt/fixture',error:'',checks:{
+        const health = {checked_at:now,ssh_alias:'example-fixture',internet_url:server.internet_url,internet_proxy:server.internet_proxy,nas_path:'/mnt/fixture',error:'',checks:{
+          proxy:{status:'ok',evidence:'tunnel',target:server.internet_proxy,detail:'HTTP CONNECT 200，代理隧道已建立'},
           internet:{status:'ok',target:server.internet_url,detail:'HTTPS HEAD 返回 HTTP 200'},
           nas:{status:'failed',target:'/mnt/fixture',detail:'5 秒内未取得结果'},
         }}
-        server.health={internet_url:server.internet_url,nas_path:health.nas_path,last:health,failure:health,checking:false}
+        server.health={internet_url:server.internet_url,internet_proxy:server.internet_proxy,nas_path:health.nas_path,last:health,failure:health,checking:false}
         server.snapshot={received_at:now,user:'fixture',gpus:[{index:0,memory_used:23593,memory_total:32768,util:98,temperature:66}],
           gpu_processes:[{gpu_index:0,pid:5120,user:'fixture',memory_used:22000,process:'experiment.py',config:'示例实验',started_at:now-7200}],
           cards:[{key:'fixture-task',name:'重构展示实验',pid:5120,user:'fixture',alive:true,level:'success',status:'正在训练',
@@ -492,17 +496,29 @@ async function run() {
       await evaluate("state.snapshot.theme='dark'; applyTheme('dark')")
       await evaluate('showFixturePage("server:" + state.snapshot.servers[0].id)')
       assert.equal(await evaluate("document.querySelector('[data-health=internet]').classList.contains('success')"), true)
+      assert.match(await evaluate("document.querySelector('[data-health=proxy].success').textContent"), /隧道已建立/)
       assert.equal(await evaluate("document.querySelector('[data-health=nas]').classList.contains('error')"), true)
       await capture('training-dark.png')
+      await evaluate("state.snapshot.servers[0].health.last.checks.internet={target:'https://pypi.org/',status:'failed',detail:'TLS 握手超时'};render()")
+      assert.equal(await evaluate("!!document.querySelector('[data-health=proxy].success') && !!document.querySelector('[data-health=internet].error')"), true)
       await evaluate("document.querySelector('[data-action=training-health-report]').click()")
       assert.equal(await evaluate("document.querySelector('#detail-dialog').open"), true)
       const report = await evaluate("document.querySelector('#dialog-content').textContent")
       assert.match(report, /example-fixture/)
       assert.match(report, /https:\/\/pypi\.org\//)
+      assert.match(report, /127\.0\.0\.1:47890/)
+      assert.match(report, /HTTP CONNECT 200/)
+      assert.match(report, /TLS 握手超时/)
       assert.match(report, /\/mnt\/fixture/)
       assert.match(report, /5 秒内未取得结果/)
       await capture('health-report.png')
       await evaluate("document.querySelector('#dialog-close').click()")
+      await evaluate("state.snapshot.servers[0].health.internet_proxy='http://127.0.0.1:47900';render()")
+      assert.match(await evaluate("document.querySelector('[data-health=proxy]').textContent"), /待检查.*47900/s)
+      assert.match(await evaluate("document.querySelector('[data-health=internet]').textContent"), /待检查/)
+      await evaluate("document.querySelector('[data-action=training-health-report]').click()")
+      assert.match(await evaluate("document.querySelector('#dialog-content').textContent"), /47890/)
+      await evaluate("document.querySelector('#dialog-close').click();state.snapshot.servers[0].health.internet_proxy=state.snapshot.servers[0].internet_proxy")
       const changedTarget = await evaluate(`(() => {
         const server = state.snapshot.servers[0]
         server.health.internet_url = 'https://new.example/health'

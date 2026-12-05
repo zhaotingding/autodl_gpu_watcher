@@ -326,8 +326,14 @@ def connect_address(addresses, timeout):
     raise last_error
 
 
-def internet(target, timeout):
+def proxy_evidence(status, evidence, detail):
+    # 与网络阶段共用子进程输出，后继 TLS 卡住时父进程仍可取得代理的真实应答。
+    print(json.dumps({"proxy": {"status": status, "evidence": evidence, "detail": detail}}), flush=True)
+
+
+def internet(target, timeout, proxy_url=""):
     url = urlsplit(target)
+    proxy = urlsplit(proxy_url) if proxy_url else None
     if url.scheme == "https":
         context = ssl.create_default_context()
         context.set_alpn_protocols(["http/1.1"])
@@ -336,11 +342,29 @@ def internet(target, timeout):
         connection = http.client.HTTPConnection(url.hostname, url.port, timeout=timeout)
     else:
         return "failed", "外网探测网址须使用 HTTP 或 HTTPS"
-    stage = phase("DNS 解析")
+    stage = phase("代理 DNS 解析" if proxy else "DNS 解析")
     try:
-        addresses = socket.getaddrinfo(connection.host, connection.port, type=socket.SOCK_STREAM)
-        stage = phase("TCP 连接")
+        host, port = (proxy.hostname, proxy.port or 80) if proxy else (connection.host, connection.port)
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        stage = phase("代理 TCP 连接" if proxy else "TCP 连接")
         connection.sock = connect_address(addresses, timeout)
+        if proxy:
+            proxy_evidence("ok", "tcp", "已建立到代理端口的 TCP 连接")
+        target_host = url.hostname.encode("idna").decode("ascii")
+        if ":" in target_host:
+            target_host = f"[{target_host}]"
+        if proxy and url.scheme == "https":
+            # 把目标域名交给代理解析。只在 CONNECT 成功后，在原 socket 内验证目标证书。
+            stage = phase("HTTP 代理 CONNECT")
+            authority = f"{target_host}:{connection.port}"
+            connection.sock.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode("ascii"))
+            with http.client.HTTPResponse(connection.sock, method="CONNECT") as reply:
+                reply.begin()
+                code = reply.status
+            if not 200 <= code < 300:
+                proxy_evidence("failed", "refused", f"代理返回 HTTP CONNECT {code}，隧道未建立")
+                return "unmeasured", "代理隧道未建立，未向目标站点发送 HEAD"
+            proxy_evidence("ok", "tunnel", f"HTTP CONNECT {code}，代理隧道已建立")
         if url.scheme == "https":
             stage = phase("TLS 握手")
             connection.sock = context.wrap_socket(connection.sock, server_hostname=connection.host)
@@ -348,9 +372,17 @@ def internet(target, timeout):
         path = quote(url.path or "/", safe="/%:@!$&'()*+,;=")
         if url.query:
             path += "?" + quote(url.query, safe="/?%:@!$&'()*+,;=[]")
+        if proxy and url.scheme == "http":
+            authority = target_host if url.port is None else f"{target_host}:{url.port}"
+            path = "http://" + authority + path
         connection.request("HEAD", path, headers={"User-Agent": "AutoDL-Watcher"})
         stage = phase("读取 HTTP 响应头")
         status = connection.getresponse().status
+        if proxy and url.scheme == "http":
+            if status == 407:
+                proxy_evidence("failed", "refused", "HTTP 代理返回 407，需要代理认证")
+                return "unmeasured", "代理要求认证，未核实目标站点"
+            proxy_evidence("ok", "response", f"HTTP 代理已应答，本次 HEAD 返回 HTTP {status}")
         reason = http.client.responses.get(status, "")
         return ("ok" if 200 <= status < 400 else "failed"), f"{url.scheme.upper()} HEAD 返回 HTTP {status} {reason}".rstrip()
     except ssl.SSLCertVerificationError as exc:
@@ -358,10 +390,12 @@ def internet(target, timeout):
     except ssl.SSLEOFError:
         return "failed", f"{stage}期间连接提前关闭（TLS EOF）"
     except http.client.RemoteDisconnected:
-        return "failed", "连接在返回 HTTP 响应头前关闭"
+        return "failed", f"{stage}期间连接提前关闭，未收到响应头"
     except TimeoutError:
         return "failed", f"{stage}超时"
-    except (OSError, http.client.HTTPException) as exc:
+    except http.client.HTTPException as exc:
+        return "failed", f"{stage}期间未取得有效 HTTP 应答（{type(exc).__name__}）"
+    except OSError as exc:
         return "failed", f"{stage}失败：{str(exc) or type(exc).__name__}"
     finally:
         connection.close()
@@ -402,9 +436,9 @@ def nas(target):
 
 
 if __name__ == "__main__":
-    kind, target, timeout = sys.argv[1:]
+    kind, target, timeout, *route = sys.argv[1:]
     try:
-        status, detail = internet(target, float(timeout)) if kind == "internet" else nas(target)
+        status, detail = internet(target, float(timeout), *route) if kind == "internet" else nas(target)
     except TimeoutError:
         status, detail = "failed", "服务器响应超时"
     except FileNotFoundError:
@@ -417,8 +451,9 @@ if __name__ == "__main__":
 '''
 
 
-def _health_outcome(output, timed_out):
+def _health_outcome(output, timed_out, proxy_url=""):
     stage = ""
+    result = proxy = None
     for line in (output or b"").splitlines():
         try:
             message = json.loads(line)  # 正常返回是文本，TimeoutExpired 中的部分输出通常是字节。
@@ -426,17 +461,28 @@ def _health_outcome(output, timed_out):
             continue
         if isinstance(message, str):
             stage = message
-        elif isinstance(message, dict) and message.get("status") in ("ok", "failed") and isinstance(message.get("detail"), str):
-            return {"status": message["status"], "detail": message["detail"]}
-    if timed_out:
+        elif isinstance(message, dict) and isinstance(message.get("proxy"), dict):
+            proxy = message["proxy"]
+        elif isinstance(message, dict) and message.get("status") in ("ok", "failed", "unmeasured") and isinstance(message.get("detail"), str):
+            result = {"status": message["status"], "detail": message["detail"]}
+    if result is None and timed_out:
         detail = (f"{stage}超时（本次检查总时限 {_HEALTH_TIMEOUT} 秒）" if stage
                   else f"{_HEALTH_TIMEOUT} 秒内未取得结果，探针未回报具体阶段")
-    else:
-        detail = f"{stage}期间检查进程退出，未返回结果" if stage else "远端检查进程未返回结果"
-    return {"status": "failed", "detail": detail}
+        result = {"status": "failed", "detail": detail}
+    elif result is None:
+        result = {"status": "failed", "detail": f"{stage}期间检查进程退出，未返回结果" if stage else "远端检查进程未返回结果"}
+    if proxy_url:
+        if proxy is None:
+            proxy = {"status": "failed" if stage else "unmeasured", "detail": result["detail"]}
+            result = {"status": "unmeasured", "detail": "未取得可用代理通道，未测到目标站点"}
+        elif proxy.get("evidence") in {"tcp", "refused"} and result["status"] != "unmeasured":
+            # 只连到端口或代理拒绝时，还没有能够归到目标站点的应答。
+            result = {"status": "unmeasured", "detail": result["detail"]}
+        result["proxy"] = dict(proxy, target=proxy_url)
+    return result
 
 
-def check_health(nas_path, internet_url=None):
+def check_health(nas_path, internet_url=None, internet_proxy=""):
     # 旧版桌面的检查请求没有网址，仍沿用原目标。
     targets = {"internet": "https://github.com/" if internet_url is None else internet_url}
     if nas_path:
@@ -445,23 +491,29 @@ def check_health(nas_path, internet_url=None):
     deadline = time.monotonic() + _HEALTH_TIMEOUT
     # 两项探测共享一个时限。NAS 无响应时仍可报告外网结果。
     for kind, target in targets.items():
+        route = [internet_proxy] if kind == "internet" and internet_proxy else []
         try:
             probes[kind] = subprocess.Popen(
-                [sys.executable, "-I", "-S", "-c", _HEALTH_WORKER, kind, target, str(_HEALTH_TIMEOUT)],
+                [sys.executable, "-I", "-S", "-c", _HEALTH_WORKER, kind, target, str(_HEALTH_TIMEOUT), *route],
                 cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 encoding="utf-8",
             )
         except OSError:
-            results[kind] = {"target": target, "status": "failed", "detail": "无法创建远端检查进程"}
+            results[kind] = {"target": target, "status": "unmeasured" if route else "failed", "detail": "无法创建远端检查进程"}
+            if route:
+                results["proxy"] = dict(results[kind], target=internet_proxy)
     for kind, process in probes.items():
+        proxy_url = internet_proxy if kind == "internet" else ""
         try:
             output, _ = process.communicate(timeout=max(0.01, deadline - time.monotonic()))
-            result = _health_outcome(output, timed_out=False)
+            result = _health_outcome(output, timed_out=False, proxy_url=proxy_url)
         except subprocess.TimeoutExpired as exc:
             # 硬挂载 I/O 可能暂时无法终止。发出结束信号后立即返回，不等待内核释放。
             process.kill()
             process.stdout.close()
-            result = _health_outcome(exc.output, timed_out=True)
+            result = _health_outcome(exc.output, timed_out=True, proxy_url=proxy_url)
+        if proxy_url:
+            results["proxy"] = result.pop("proxy")
         results[kind] = {"target": targets[kind], **result}
     return {"operation": "check_health", "checks": results}
 
@@ -470,7 +522,7 @@ def collect(request):  # 只读命令分派。健康检查不会扫描进程、�
     if request.get("operation") == "read_log":
         return read_training_log(request)  # 用户手动读取日志不重复扫描GPU，也不另开SSH。
     if request.get("operation") == "check_health":
-        return check_health(request.get("nas_path", ""), request.get("internet_url"))
+        return check_health(request.get("nas_path", ""), request.get("internet_url"), request.get("internet_proxy", ""))
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     boot_time = int(next(line.split()[1] for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime ")))
     ticks = os.sysconf("SC_CLK_TCK")

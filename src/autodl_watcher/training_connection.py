@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import threading
 
-from .training_config import validate_internet_url
+from .training_config import validate_internet_proxy, validate_internet_url
 
 
 def ssh_executable():
@@ -105,21 +105,25 @@ class TrainingConnection:  # 每个训练监控保留自己的SSH进程；不借
             self.samples += 1
             return payload
 
-    def check_health(self, internet_url=None):
+    def check_health(self, internet_url=None, internet_proxy=None):
         target = validate_internet_url(self.server.internet_url if internet_url is None else internet_url)
+        proxy = validate_internet_proxy(self.server.internet_proxy if internet_proxy is None else internet_proxy)
         with self._request:
-            payload = self._exchange({"operation": "check_health", "internet_url": target, "nas_path": self.server.nas_path})
+            payload = self._exchange({"operation": "check_health", "internet_url": target, "internet_proxy": proxy,
+                                      "nas_path": self.server.nas_path})
             checks = payload.get("checks")
             expected = {"internet", "nas"} if self.server.nas_path else {"internet"}
+            if proxy:
+                expected.add("proxy")
             if payload.get("operation") != "check_health" or not isinstance(checks, dict) or set(checks) != expected or any(
-                    not isinstance(check, dict) or check.get("status") not in {"ok", "failed"}
+                    not isinstance(check, dict) or check.get("status") not in {"ok", "failed", "unmeasured"}
                     or not isinstance(check.get("target"), str) or not isinstance(check.get("detail"), str)
                     for check in checks.values()):
                 self._discard()
                 raise ValueError("服务器连通性检查响应格式错误")
-            if checks["internet"]["target"] != target:
+            if checks["internet"]["target"] != target or (proxy and checks["proxy"]["target"] != proxy):
                 self._discard()
-                raise ValueError("外网探测返回的网址与本次请求不符")
+                raise ValueError("探测返回的网址或代理与本次请求不符")
             return checks
 
     def read_log(self, card):

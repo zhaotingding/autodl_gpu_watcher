@@ -39,7 +39,7 @@ SSH 探针为每条已确认日志保留设备号、inode、长度及纳秒修�
 
 默认 Electron 训练页通过同一 SSH 采样连接先取连通性结果，再读训练日志。两次自动检查至少间隔 60 秒。用户主动检查时复用活动连接，监控已停时只建立一次短时会话。切页、刷新快照和打开报告均只读缓存。关闭应用或停止采样要回收本实例的会话，过时检查结果按原代次丢弃。
 
-外网通过服务器默认网络，对该服务器个人配置的 `internet_url` 发一次 HTTP／HTTPS HEAD。旧配置和缺网址的旧探针请求沿用 GitHub 主页。只改网址时复用已有 SSH 会话，在调度每次检查时固定 URL。灯只使用与该目标匹配的结果，失败报告保留发生时的目标与原因。网络进程在 DNS、TCP、TLS、HTTP 各阶段回报进度，父进程到达 5 秒总时限时使用已知阶段。验证见 `test_server_health.py`、`test_training_service.py` 与 `electron_smoke.cjs`。
+远端向 `internet_url` 发一次 HEAD。每台服务器可用 `internet_proxy` 指定远端 HTTP 代理，空值沿用默认网络。旧配置或旧请求缺少网址时沿用 GitHub 主页。改网址或代理时复用已有 SSH 会话，每次调度固定两项值。HTTPS 经代理先在原 socket 上取得 CONNECT 应答，再保持目标证书校验完成 HEAD。代理结果和目标结果分别回传，子进程在 5 秒总时限中途退出也保留已取得的代理证据。HTTP 目标使用绝对 URI 转发。历史报告保留原路由，界面只用与本轮相符的结果。验证见 `test_server_health.py`、`test_training_service.py` 和 `electron_smoke.cjs`。
 
 NAS 使用当前服务器保存的 Linux 共享目录，打开目录后用文件描述符挂载 ID 校验实际 CIFS／SMB 或 NFS 文件系统。两项检查在独立子进程内并行运行。硬挂载 I/O 如尚未退出，同用户同路径的检查互斥。SSH 失败时两项都未测到。
 

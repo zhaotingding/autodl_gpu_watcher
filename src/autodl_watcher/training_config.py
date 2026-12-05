@@ -29,6 +29,19 @@ def validate_internet_url(value):
     return value
 
 
+def validate_internet_proxy(value):
+    if value == "":
+        return value
+    message = "请填写服务器上的 HTTP 代理地址（例如 http://127.0.0.1:7890），仅含主机和可选端口，留空使用服务器默认网络"
+    try:
+        proxy = urlsplit(validate_internet_url(value))
+    except ValueError:
+        raise ValueError(message) from None
+    if proxy.scheme != "http" or proxy.path not in {"", "/"} or "?" in value:
+        raise ValueError(message)
+    return value
+
+
 @dataclass(frozen=True)
 class TrainingServer:  # SSH凭据仍由用户的OpenSSH管理，本地配置只保存连接别名与读取范围。
     id: str
@@ -42,6 +55,11 @@ class TrainingServer:  # SSH凭据仍由用户的OpenSSH管理，本地配置只
     pinned: bool = False  # 新服务器由用户选择是否固定到主窗口标签，不按名称预设。
     nas_path: str = ""  # 此 SSH 用户下的共享目录。留空时只检查外网。
     internet_url: str = DEFAULT_INTERNET_URL
+    internet_proxy: str = ""
+
+    @property
+    def health_route(self):
+        return self.internet_url, self.internet_proxy
 
     def validate(self):
         if not self.id or not self.name.strip() or not re.fullmatch(r"[\w.@:-]+", self.ssh_alias) or self.ssh_alias.startswith("-"):
@@ -54,6 +72,7 @@ class TrainingServer:  # SSH凭据仍由用户的OpenSSH管理，本地配置只
                 not PurePosixPath(self.nas_path).is_absolute() or not self.nas_path.isprintable())):
             raise ValueError("NAS 目录须为远程 Linux 绝对路径，留空则跳过 NAS 检查")
         validate_internet_url(self.internet_url)
+        validate_internet_proxy(self.internet_proxy)
         if self.entry and not re.fullmatch(r"autodl-\d+-\d+", self.entry):
             raise ValueError("AutoDL入口应为autodl-203-1这样的编号")
         if not self.scripts.strip() or not math.isfinite(float(self.stalled_minutes)) or float(self.stalled_minutes) <= 0:

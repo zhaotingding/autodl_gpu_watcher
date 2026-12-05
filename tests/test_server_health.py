@@ -1,8 +1,10 @@
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
+import os
 from pathlib import Path
+import shutil
 import socket
 import ssl
 import subprocess
@@ -15,6 +17,18 @@ from autodl_watcher import remote_probe
 from autodl_watcher.training_config import TrainingServer, load_servers, save_servers
 
 
+@contextmanager
+def http_proxy_fixture(handler):
+    with HTTPServer(("127.0.0.1", 0), handler) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{proxy.server_port}"
+        finally:
+            proxy.shutdown()
+            thread.join()
+
+
 class RemoteHealthTest(unittest.TestCase):
     def test_per_server_urls_round_trip_and_old_configuration_keeps_its_default(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -22,7 +36,9 @@ class RemoteHealthTest(unittest.TestCase):
             path.write_text("- id: old\n  name: Old\n  ssh_alias: old\n  custom: keep\n", encoding="utf-8")
             old, = load_servers(path)
             self.assertEqual(old.internet_url, "https://github.com/")
-            other = TrainingServer("other", "Other", "other", internet_url="https://pypi.org/")
+            self.assertEqual(old.internet_proxy, "")
+            other = TrainingServer("other", "Other", "other", internet_url="https://pypi.org/",
+                                   internet_proxy="http://127.0.0.1:7890")
             save_servers(path, [old, other])
             self.assertEqual(load_servers(path), [old, other])
             self.assertIn("custom: keep", path.read_text(encoding="utf-8"))
@@ -30,6 +46,122 @@ class RemoteHealthTest(unittest.TestCase):
                         "https://u:p@a/", "https://a/#fragment", "https://a/\nb"):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "探测网址"):
                 TrainingServer("s", "S", "alias", internet_url=invalid).validate()
+
+        for proxy in ("socks5h://localhost:7890", "https://localhost:7890", "http://u:p@localhost:7890",
+                      "http://localhost:7890/query", "http://localhost:7890/?token=private", "http://x:99999"):
+            with self.subTest(proxy=proxy), self.assertRaisesRegex(ValueError, "HTTP 代理") as error:
+                TrainingServer("s", "S", "alias", internet_proxy=proxy).validate()
+            self.assertNotIn("private", str(error.exception))
+
+    def test_timeout_after_connect_marks_only_the_target_as_failed(self):
+        child = Mock()
+        via = "http://127.0.0.1:7890"
+        progress = '\n'.join(map(json.dumps, [
+            {"proxy": {"status": "ok", "evidence": "tunnel", "detail": "HTTP CONNECT 200"}},
+            "TLS 握手"
+        ])).encode("ascii")
+        child.communicate.side_effect = subprocess.TimeoutExpired("probe", 5, output=progress)
+        with patch.object(remote_probe.subprocess, "Popen", return_value=child) as launch:
+            checks = remote_probe.collect({"operation": "check_health", "internet_url": "https://fixture.invalid/",
+                                           "internet_proxy": via})["checks"]
+        launch.assert_called_once()
+        self.assertEqual((checks["proxy"]["target"], checks["proxy"]["status"]), (via, "ok"))
+        self.assertEqual(checks["internet"]["status"], "failed")
+        self.assertIn("TLS 握手", checks["internet"]["detail"])
+
+        partial = ('\n'.join(map(json.dumps, [
+            {"proxy": {"status": "ok", "evidence": "tcp", "detail": "已连接代理端口"}},
+            "HTTP 代理 CONNECT"
+        ])) + '\n').encode("ascii")
+        child.communicate.side_effect = subprocess.TimeoutExpired("probe", 5, output=partial)
+        with patch.object(remote_probe.subprocess, "Popen", return_value=child):
+            checks = remote_probe.check_health("", "https://fixture.invalid/", via)["checks"]
+        self.assertEqual(checks["proxy"]["evidence"], "tcp")
+        self.assertEqual(checks["internet"]["status"], "unmeasured")
+        self.assertIn("CONNECT", checks["internet"]["detail"])
+
+    def test_proxy_rejection_and_target_tls_failure_are_distinct_using_one_connect(self):
+        seen = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                seen.append(self.path)
+                self.send_response(407 if self.path.startswith("restricted.") else 200)
+                self.end_headers()
+                self.close_connection = True
+            def log_message(self, *_):
+                pass
+        with http_proxy_fixture(Handler) as proxy:
+            for host, expected in (("restricted.invalid", ("failed", "unmeasured")), ("other.invalid", ("ok", "failed"))):
+                target = "https://" + host + ":8443/x"
+                checks = remote_probe.collect({"operation": "check_health", "internet_url": target, "internet_proxy": proxy})["checks"]
+                self.assertEqual((checks["proxy"]["status"], checks["internet"]["status"]), expected)
+                self.assertEqual((checks["proxy"]["target"], checks["internet"]["target"]), (proxy, target))
+                if expected[0] == "ok":
+                    self.assertEqual(checks["proxy"]["evidence"], "tunnel")
+                    self.assertIn("TLS", checks["internet"]["detail"])
+                else:
+                    self.assertIn("407", checks["proxy"]["detail"])
+        self.assertEqual(seen, ["restricted.invalid:8443", "other.invalid:8443"])
+
+    def test_http_forwarding_uses_the_absolute_target_and_handles_proxy_auth(self):
+        seen = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                seen.append((self.path, self.headers["Host"]))
+                self.send_response(407 if self.path.endswith("/auth") else 503 if self.path.endswith("/down") else 204)
+                self.end_headers()
+            def log_message(self, *_):
+                pass
+        with http_proxy_fixture(Handler) as proxy:
+            for suffix, expected in (("check?run=1", ("ok", "ok")), ("down", ("ok", "failed")), ("auth", ("failed", "unmeasured"))):
+                target = "http://no-dns.invalid:8081/" + suffix
+                checks = remote_probe.collect({"operation": "check_health", "internet_url": target, "internet_proxy": proxy})["checks"]
+                self.assertEqual((checks["proxy"]["status"], checks["internet"]["status"]), expected)
+                self.assertEqual(seen[-1], (target, "no-dns.invalid:8081"))
+        self.assertEqual(len(seen), 3)
+
+    @unittest.skipUnless(shutil.which("openssl"), "真实 TLS 回环验收使用 OpenSSL 生成临时测试证书")
+    def test_real_tls_after_connect_checks_target_certificate_and_sends_one_head(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as directory:
+            crt, key = (Path(directory)/name for name in ("fixture.crt", "fixture.key"))
+            config = Path(directory) / "openssl.cnf"
+            config.write_text("[req]\nprompt=no\ndistinguished_name=subject\nx509_extensions=extensions\n"
+                              "[subject]\nCN=health-fixture.invalid\n[extensions]\nsubjectAltName=DNS:health-fixture.invalid\n"
+                              "basicConstraints=critical,CA:TRUE\n", encoding="ascii")
+            subprocess.run([shutil.which("openssl"), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                            "-config", str(config),
+                            "-keyout", str(key), "-out", str(crt)], capture_output=True, check=True, timeout=20)
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(crt, key)
+            class Handler(BaseHTTPRequestHandler):
+                def do_CONNECT(self):
+                    seen.append(("CONNECT", self.path))
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.flush()
+                    self.close_connection = True
+                    # 本机代理在隧道内充当合成目标站点，校验目标域名和真实 TLS 握手。
+                    try:
+                        sock = tls.wrap_socket(self.connection, server_side=True)
+                    except (ssl.SSLError, ConnectionResetError):
+                        # 客户端在域名校验失败后可以直接重置测试连接。
+                        return
+                    with sock, sock.makefile("rb") as request:
+                        seen.append(tuple(request.readline().decode("ascii").split()[:2]))
+                        while request.readline() not in (b"\r\n", b""):
+                            pass
+                        sock.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                def log_message(self, *_):
+                    pass
+            with http_proxy_fixture(Handler) as proxy, patch.dict(os.environ, SSL_CERT_FILE=str(crt)):
+                for host, status in (("health-fixture.invalid", "ok"), ("wrong-fixture.invalid", "failed")):
+                    checks = remote_probe.collect({"operation": "check_health", "internet_url": f"https://{host}/ok?a=1",
+                                                   "internet_proxy": proxy})["checks"]
+                    self.assertEqual(checks["proxy"]["evidence"], "tunnel")
+                    self.assertEqual(checks["internet"]["status"], status)
+                    self.assertIn("204" if status == "ok" else "证书验证失败", checks["internet"]["detail"])
+        self.assertEqual(seen, [("CONNECT", "health-fixture.invalid:443"), ("HEAD", "/ok?a=1"), ("CONNECT", "wrong-fixture.invalid:443")])
 
     def test_remote_worker_probes_the_selected_port_path_and_query_using_head(self):
         received = []

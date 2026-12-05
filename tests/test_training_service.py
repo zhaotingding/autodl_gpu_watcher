@@ -129,7 +129,7 @@ class BackgroundTrainingTest(unittest.TestCase):
         entered, closed = threading.Event(), threading.Event()
         connection = Mock(server=self.server)
 
-        def check(url):
+        def check(url, proxy):
             entered.set()
             closed.wait(2)
             return {"internet": {"status": "failed", "target": url, "detail": "超时"}}
@@ -152,7 +152,7 @@ class BackgroundTrainingTest(unittest.TestCase):
         old = self.server.internet_url
         new = "https://pypi.org/"
         entered, release = threading.Event(), threading.Event()
-        def check(url):
+        def check(url, proxy):
             if url == old:
                 entered.set()
                 release.wait(2)
@@ -174,6 +174,35 @@ class BackgroundTrainingTest(unittest.TestCase):
         self.assertIs(self.service.states["s"]["connection"], connection)
         self.assertEqual(self.service.health("s")["failure"]["internet_url"], old)
         self.assertEqual(self.service.health("s")["last"]["internet_url"], new)
+
+    def test_changing_proxy_only_keeps_the_inflight_route_and_previous_failure(self):
+        self.service.start("s", 60)
+        connection = self.service.states["s"]["connection"]
+        old_proxy, new_proxy = "", "http://127.0.0.1:7890"
+        entered, release = threading.Event(), threading.Event()
+        def check(target, proxy):
+            if proxy == old_proxy:
+                entered.set()
+                release.wait(2)
+                return {"internet": {"target": target, "status": "failed", "detail": "TLS 握手超时"}}
+            return {"internet": {"target": target, "status": "ok", "detail": "HTTP 200"},
+                    "proxy": {"target": proxy, "status": "ok", "detail": "HTTP CONNECT 200", "evidence": "tunnel"}}
+        with patch.object(connection, "check_health", side_effect=check) as probe:
+            self.service.check_health("s")
+            try:
+                self.assertTrue(entered.wait(1))
+                self.service.register(replace(self.server, internet_proxy=new_proxy))
+                self.assertEqual(self.service.health("s")["internet_proxy"], old_proxy)
+            finally:
+                release.set()
+                wait_training(self.service)
+            self.assertEqual(self.service.health("s")["internet_proxy"], new_proxy)
+            self.service.check_health("s")
+            wait_training(self.service)
+        self.assertEqual([call.args[1] for call in probe.call_args_list], [old_proxy, new_proxy])
+        self.assertIs(self.service.states["s"]["connection"], connection)
+        self.assertEqual(self.service.health("s")["failure"]["internet_proxy"], old_proxy)
+        self.assertEqual(self.service.health("s")["last"]["internet_proxy"], new_proxy)
 
     def test_stop_during_parse_discards_tracker_changes_and_old_error(self):
         state = self.service.states["s"]

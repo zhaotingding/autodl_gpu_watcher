@@ -355,34 +355,41 @@ function trainingHealth(server) {
   const health = server.health || {};
   const last = health.last;
   const lastUrl = last?.checks.internet?.target || last?.internet_url;
-  const items = [["internet", "外网", health.internet_url || server.internet_url || lastUrl], ["nas", "NAS", health.nas_path]];
-  const lamps = items.map(([key, name, target]) => {
-    // 改网址后，旧结果保留在原报告中。新网址只显示自己的检查状态。
-    const matched = key !== "internet" || lastUrl === target;
+  const url = health.internet_url || server.internet_url || lastUrl;
+  const proxy = health.internet_proxy ?? server.internet_proxy ?? "";
+  // 在途与历史记录都绑定网址和出站路径。
+  const sameRoute = lastUrl === url && (last?.internet_proxy || "") === proxy;
+  function lamp(key, name, target) {
+    const matched = key === "nas" || sameRoute;
     const check = matched ? last?.checks[key] : null;
     const level = health.checking ? "" : check?.status === "ok" ? "success" : check?.status === "failed" ? "error" : "";
-    const label = key === "nas" && !health.nas_path ? "未配置" :
-      health.checking ? "检查中" : level === "success" ? "正常" : level === "error" ? "失败" :
-      matched && last?.error ? "未测到" : "待检查";
+    const proxyLabel = { tunnel: "隧道已建立", tcp: "TCP 已连接", response: "HTTP 已应答", refused: "已拒绝" };
+    const label = key === "nas" && !health.nas_path ? "未配置" : health.checking ? "检查中" :
+      key === "proxy" && proxyLabel[check?.evidence] ? proxyLabel[check.evidence] :
+      level === "success" ? "正常" : level === "error" ? "失败" : check?.status === "unmeasured" || (matched && last?.error) ? "未测到" : "待检查";
     const address = escapeHtml(target || (key === "nas" ? "在连接设置填写共享目录" : "在连接设置填写探测网址"));
-    return `<div class="health-item"><div class="inline-status ${level}" data-health="${key}"><span class="signal" aria-hidden="true"></span><strong>${name}</strong><span>${label}</span>
-      <span class="subtle health-target" title="${address}">${address}</span></div></div>`;
-  }).join("");
+    return `<div class="inline-status ${level}" data-health="${key}" title="${escapeHtml(check?.detail || "")}"><span class="signal" aria-hidden="true"></span><strong>${name}</strong><span>${label}</span>
+      <span class="subtle health-target" title="${address}">${address}</span></div>`;
+  }
   return `<div class="health-heading"><h2>服务器连通性</h2><div class="actions-group">
       ${button("training-check-health", "立即检查", server.status?.busy || server.status?.closing ? "disabled" : "")}
       ${button("training-health-report", "失败报告", health.failure ? "" : "disabled")}
     </div></div>
-    <div class="health-items" role="status">${lamps}</div>
+    <div class="health-items" role="status"><div class="health-item">${proxy ? lamp("proxy", "HTTP 代理", proxy) : ""}
+      ${lamp("internet", proxy ? "目标站点" : "站点（默认网络）", url)}</div><div class="health-item">${lamp("nas", "NAS", health.nas_path)}</div></div>
     ${last ? `<p class="subtle health-time" title="${escapeHtml(dateTime(last.checked_at))}">上次检查 ${escapeHtml(clock(last.checked_at))}</p>` : ""}`;
 }
 
 function openHealthReport(server) {
   const report = server.health.failure;
   const lines = [`服务器 ${server.name}（${report.ssh_alias}）`, `检查时间 ${dateTime(report.checked_at)}`];
+  lines.push("出站方式 · " + (report.internet_proxy ? "远端 HTTP 代理" : "服务器默认网络"));
   if (report.error) lines.push(`SSH 检查 · ${report.error}`);
-  for (const [key, name, target] of [["internet", "外网", report.internet_url], ["nas", "NAS", report.nas_path]]) {
+  const items = [["internet", "目标站点", report.internet_url], ["nas", "NAS", report.nas_path]];
+  if (report.internet_proxy) items.unshift(["proxy", "HTTP 代理", report.internet_proxy]);
+  for (const [key, name, target] of items) {
     const check = report.checks[key];
-    if (check) lines.push(`${name} · ${check.status === "ok" ? "正常" : "失败"}\n目标 ${check.target}\n${check.status === "failed" ? "原因" : "结果"} ${check.detail}`);
+    if (check) lines.push(`${name} · ${check.status === "ok" ? "正常" : check.status === "failed" ? "失败" : "未测到"}\n目标 ${check.target}\n${check.status === "ok" ? "结果" : "原因"} ${check.detail}`);
     else lines.push(target ? `${name} · 未测到\n目标 ${target}` : `${name} · 未配置`);
   }
   return openDialog("连通性失败报告", `<pre class="detail-pre wrap-pre">${escapeHtml(lines.join("\n\n"))}</pre>`);
@@ -501,7 +508,7 @@ function taskCard(card, server) {
 
 function settingsPage() {
   const tabs = [["monitor", "AutoDL 监控"], ["servers", "服务器连接"], ["ai", "AI 规则"], ["usage", "用量与消费"], ["icon", "应用图标"]];
-  return `<label class="settings-search">查找设置 <input id="settings-search" type="search" value="${escapeHtml(state.settingsQuery)}" placeholder="监控、SSH、密钥、费用…" /></label><div class="settings-tabs" role="tablist">${tabs.map(([id, label]) => `<button type="button" role="tab" aria-selected="${state.settingsTab === id}" class="tab-button ${state.settingsTab === id ? "active" : ""}" data-settings="${id}" data-keywords="${({monitor:"GPU Telemetry 密码 电源 开机 外观 主题",servers:"主机 SSH 固定 路径 NAS 共享 外网 探测 网址",ai:"模型 密钥 接口 计价 提示词",usage:"Token 账本 费用",icon:"快捷方式 ICO"})[id]}">${label}</button>`).join("")}</div><div class="settings-content" id="settings-content"></div>`;
+  return `<label class="settings-search">查找设置 <input id="settings-search" type="search" value="${escapeHtml(state.settingsQuery)}" placeholder="监控、SSH、密钥、费用…" /></label><div class="settings-tabs" role="tablist">${tabs.map(([id, label]) => `<button type="button" role="tab" aria-selected="${state.settingsTab === id}" class="tab-button ${state.settingsTab === id ? "active" : ""}" data-settings="${id}" data-keywords="${({monitor:"GPU Telemetry 密码 电源 开机 外观 主题",servers:"主机 SSH 固定 路径 NAS 共享 外网 探测 网址 代理 Clash",ai:"模型 密钥 接口 计价 提示词",usage:"Token 账本 费用",icon:"快捷方式 ICO"})[id]}">${label}</button>`).join("")}</div><div class="settings-content" id="settings-content"></div>`;
 }
 
 function monitorSettings(snapshot) {
@@ -517,9 +524,10 @@ function monitorSettings(snapshot) {
 function serverSettings(snapshot) {
   const servers = snapshot.servers || [];
   const existing = servers.find((server) => server.id === state.editingServer);
-  const server = existing || { id: "", name: "", ssh_alias: "", python: "python3", project: "", entry: "", internet_url: snapshot.default_internet_url, scripts: "train.py,trainer.py,train_*.py", stalled_minutes: 120, pinned: false };
+  const server = existing || { id: "", name: "", ssh_alias: "", python: "python3", project: "", entry: "", internet_url: snapshot.default_internet_url, internet_proxy: "", scripts: "train.py,trainer.py,train_*.py", stalled_minutes: 120, pinned: false };
   return `<div class="server-layout"><div class="server-list">${servers.map((item) => `<button type="button" class="${item.id === state.editingServer ? "active" : ""}" data-edit-server="${escapeHtml(item.id)}">${escapeHtml(item.name)}</button>`).join("")}${button("new-server", "＋ 添加服务器", 'class="add-server"')}</div><div><h2 class="form-section">${existing ? escapeHtml(existing.name) : "添加服务器"}</h2><form id="server-form" data-server="${escapeHtml(server.id)}"><div class="form-grid">${field("server-name", "显示名称", server.name, "text", "required")}${field("server-alias", "SSH 别名", server.ssh_alias, "text", "required")}${field("server-python", "远程 Python", server.python, "text", "required")}${field("server-project", "远程项目目录", server.project, "text", 'placeholder="可选，远程绝对路径"')}
-    ${field("server-internet-url", "外网探测网址", server.internet_url, "url", "required")}${field("server-nas-path", "NAS 共享目录", server.nas_path, "text", 'placeholder="/mnt/nas，留空跳过"')}${field("server-entry", "AutoDL 入口", server.entry, "text", 'placeholder="可选，例如 autodl-203-1"')}${field("server-scripts", "脚本 / 通配符", server.scripts, "text", "required")}${field("server-stalled", "无进展提醒 / 分钟", server.stalled_minutes, "number", 'min="1" required')}${check("server-pinned", "固定在导航栏", server.pinned)}</div><p class="form-note">外网探测使用服务器的默认网络访问所填网址。单独修改网址，下一次检查生效。SSH 连接修改在下次启动监控时生效。NAS 使用远程 Linux 绝对路径。</p><div class="form-actions">${existing ? button("open-server", "打开训练页") + button("delete-server", "删除服务器", 'class="danger"') : ""}<button type="submit" class="primary">保存连接</button></div></form></div></div>`;
+    ${field("server-internet-url", "外网探测网址", server.internet_url, "url", "required")}
+    ${field("server-internet-proxy", "远端 HTTP 代理", server.internet_proxy || "", "url", 'placeholder="http://127.0.0.1:7890（可选）"')}${field("server-nas-path", "NAS 共享目录", server.nas_path, "text", 'placeholder="/mnt/nas，留空跳过"')}${field("server-entry", "AutoDL 入口", server.entry, "text", 'placeholder="可选，例如 autodl-203-1"')}${field("server-scripts", "脚本 / 通配符", server.scripts, "text", "required")}${field("server-stalled", "无进展提醒 / 分钟", server.stalled_minutes, "number", 'min="1" required')}${check("server-pinned", "固定在导航栏", server.pinned)}</div><p class="form-note">代理地址按该 SSH 服务器的网络填写，留空使用默认网络。网址和代理单独保存后在下一次检查生效。SSH 连接修改在下次启动监控时生效。NAS 使用远程 Linux 绝对路径。</p><div class="form-actions">${existing ? button("open-server", "打开训练页") + button("delete-server", "删除服务器", 'class="danger"') : ""}<button type="submit" class="primary">保存连接</button></div></form></div></div>`;
 }
 
 function aiSettingsForm(config, hasKey) {
@@ -1078,7 +1086,7 @@ async function saveSettingsForm(form, submitter = null) {
       toast("采集站设置已保存。");
     } else if (form.id === "server-form") {
       const server = { id: form.dataset.server || crypto.randomUUID(), name: val("server-name").trim(), ssh_alias: val("server-alias").trim(),
-        python: val("server-python").trim(), project: val("server-project").trim(), internet_url: val("server-internet-url").trim(), nas_path: val("server-nas-path").trim(), entry: val("server-entry").trim(),
+        python: val("server-python").trim(), project: val("server-project").trim(), internet_url: val("server-internet-url").trim(), internet_proxy: val("server-internet-proxy").trim(), nas_path: val("server-nas-path").trim(), entry: val("server-entry").trim(),
         scripts: val("server-scripts").trim(), stalled_minutes: Number(val("server-stalled")) };
       if (!form.dataset.server) server.pinned = checked("server-pinned");
       await call("servers.save", { server }, submitter);
