@@ -326,6 +326,9 @@ class DesktopBackend:
             for server in self.servers:
                 status = self.training.status(server.id)
                 selected = view == "server" and server.id == server_id
+                if status["pending"] and view != "settings":
+                    # 设置页展示已保存的下一份连接，导航和训练页标明采样的实际来源。
+                    server = replace(self.training.server(server.id), pinned=server.pinned)
                 item = (asdict(server) if view in {None, "settings"} or selected else
                         {"id": server.id, "name": server.name, "pinned": server.pinned})
                 if selected or view is None:

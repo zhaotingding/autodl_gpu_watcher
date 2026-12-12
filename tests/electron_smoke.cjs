@@ -288,7 +288,13 @@ async function run() {
       const server=structuredClone(selectedServer())
       server.snapshot={gpus:Array.from({length:40},(_,index)=>({index,memory_total:32768,util:index})),
         cards:['one','two'].map(key=>({key,alive:true,pid:1,progress:{phase:'unknown'},preview:'sample'}))}
+      server.status.active=true
+      server.status.last_sample_at=null
       renderTraining(server)
+      const waiting=document.querySelector('#training-summary').textContent.includes('上一次监控')
+      server.status.last_sample_at=Date.now()/1000
+      renderTraining(server)
+      const updated=!document.querySelector('#training-summary').textContent.includes('上一次监控')
       const pane=document.querySelector('.training-output'), interval=document.querySelector('#training-interval')
       pane.style.height='300px';pane.scrollTop=90;interval.focus();interval.value='137'
       server.snapshot.gpus[0].util=93;renderTraining(server)
@@ -298,9 +304,10 @@ async function run() {
       const sameCard=second===document.querySelector('[data-task-key=two]')
       second.querySelector('[data-action=training-log]').focus()
       server.snapshot.cards[1].status='已采样';renderTraining(server)
-      return [...stable,sameCard && document.activeElement.dataset.task==='two']
+      return [...stable,sameCard && document.activeElement.dataset.task==='two',waiting,updated]
     })()`)
     assert.ok(trainingView[0] && trainingView[1]===90 && trainingView[2]>=290 && trainingView[3] && trainingView[4]==='137' && trainingView[5], '训练快照刷新丢失阅读状态 '+JSON.stringify(trainingView))
+    assert.deepEqual(trainingView.slice(6), [true,true], 'SSH 重启后的缓存标记没有随新样本更新')
     await evaluate("document.querySelector('[data-action=server-settings]').click()")
     await wait(() => evaluate("!!document.querySelector('#server-pinned')"), '连接设置入口未打开。')
     await evaluate("document.querySelector('#server-pinned').click()")

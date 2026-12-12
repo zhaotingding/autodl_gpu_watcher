@@ -73,8 +73,10 @@ class TrainingService:
         return targets
 
     def monitored_snapshots(self):
+        # 自动规则只能使用本次启动后接纳的采样。保留卡片和本地重解析都不算新采样。
         return [(key, state["snapshot"]) for key, state in self.states.items()
-                if state["active"] and state["snapshot"] and not state["snapshot"].get("error")]
+                if state["active"] and state.get("last_sample_at") is not None
+                and state["snapshot"] and not state["snapshot"].get("error")]
 
     def status(self, server_id):  # 返回轻量状态副本，界面无需访问连接或调度器内部字典。
         state = self.states[server_id]
@@ -143,7 +145,8 @@ class TrainingService:
         self._check_alias_available(server_id, state)
         if state["connection"].closed:
             state["connection"] = TrainingConnection(state["server"])
-        state.update(active=True, interval=interval, due=state["due"] if state["failures"] else 0)
+        state.update(active=True, interval=interval, last_sample_at=None,
+                     due=state["due"] if state["failures"] else 0)
 
     def _check_alias_available(self, server_id, state):
         if any(other["server"].ssh_alias.casefold() == state["server"].ssh_alias.casefold()
@@ -194,6 +197,8 @@ class TrainingService:
 
     def stop(self, server_id):
         state = self.states[server_id]
+        if self._closing(state):
+            return  # 同一次收尾只推进一次代次，否则原线程的完成事件会被当成过期结果。
         state.update(active=False, generation=state["generation"] + 1, reparse_pending=False, checking_route=None)
         self._close_connection(server_id, state)  # terminate/wait 只在收尾线程执行，按钮立即返回。
 

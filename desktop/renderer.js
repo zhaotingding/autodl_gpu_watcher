@@ -438,7 +438,9 @@ function renderTraining(server) {
   historyButton.hidden = !history;
   historyButton.textContent = `${state.showHistory.has(server.id) ? "收起" : "查看"}历史运行（${history}）`;
 
-  const warning = snapshot?.error || (status.closing ? "正在回收本程序的 SSH 连接" : !status.active && snapshot ? "采集已停止，显示最近结果" : "");
+  const waiting = status.active && snapshot && !status.last_sample_at;
+  const warning = snapshot?.error || (status.closing ? "正在回收本程序的 SSH 连接" :
+    waiting ? "等待本次首次采样，当前显示上一次监控的结果" : !status.active && snapshot ? "采集已停止，显示最近结果" : "");
   const ssh = !status.active ? "SSH 监控已停止" : status.failures ? "SSH 采集失败" :
     status.last_sample_at ? "SSH 最近成功采样 " + clock(status.last_sample_at) : "SSH 等待首次采样";
   const live = cards.filter(card => card.alive && !card.history);

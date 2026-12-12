@@ -263,6 +263,50 @@ class DesktopBackendTest(unittest.TestCase):
             ai.assert_called_once()
             platform.assert_not_called()
 
+    def test_restarted_ssh_waits_for_a_new_sample_before_auto_generating(self):
+        from test_training import snapshot
+        from training_helpers import wait_training
+        self.backend.save_server({"id": "ssh", "name": "训练机", "ssh_alias": "fixture"})
+        training = self.backend.training
+        training.start("ssh", 60)
+        training.receive(("ssh", 0, snapshot("上次运行"), ""))
+        wait_training(training)
+        training.stop("ssh")
+        wait_training(training)
+        self.backend.ai.config.update(auto_generate=True, model="fixture")
+        training.start("ssh", 60)
+        with patch.object(self.backend.ai, "generate") as generate:
+            self.backend.ai.tick()
+            generate.assert_not_called()
+            self.assertIsNone(training.status("ssh")["last_sample_at"])
+            self.assertIn("上次运行", training.snapshot("ssh")["cards"][0]["details"])
+            training.reparse("ssh")
+            wait_training(training)
+            self.backend.ai.tick()
+            generate.assert_not_called()
+            training.receive(("ssh", training.status("ssh")["generation"], snapshot("本次运行"), ""))
+            wait_training(training)
+            self.backend.ai.tick()
+            generate.assert_called_once()
+            self.assertEqual(generate.call_args.args[2], "本次运行")
+            wait_training(training)
+
+    def test_pending_connection_does_not_relabel_active_ssh_data(self):
+        from training_helpers import wait_training
+        self.backend.save_server({"id": "ssh", "name": "原服务器", "ssh_alias": "old", "project": "/original"})
+        self.backend.training.start("ssh", 60)
+        self.backend.save_server({"id": "ssh", "name": "新服务器", "ssh_alias": "new", "project": "/next", "pinned": True})
+        page = self.backend.snapshot("server", server_id="ssh")["servers"][0]
+        saved = self.backend.snapshot("settings", section="servers")["servers"][0]
+        self.assertEqual((page["name"], page["ssh_alias"], page["project"]), ("原服务器", "old", "/original"))
+        self.assertTrue(page["pinned"])
+        self.assertEqual((saved["name"], saved["ssh_alias"]), ("新服务器", "new"))
+        self.backend.training.stop("ssh")
+        wait_training(self.backend.training)
+        self.backend.training.start("ssh", 60)
+        page = self.backend.snapshot("server", server_id="ssh")["servers"][0]
+        self.assertEqual((page["name"], page["ssh_alias"], page["project"]), ("新服务器", "new", "/next"))
+
     def test_ico_import_keeps_authored_frames_and_reset_preserves_original_file(self):
         import autodl_watcher
         original = Path(autodl_watcher.__file__).with_name("default.ico")
@@ -463,7 +507,7 @@ class DesktopBackendTest(unittest.TestCase):
         server = TrainingServer("auto-fixture", "Fixture", "unused")
         self.backend.training.register(server)
         state = self.backend.training.states[server.id]
-        state.update(active=True, snapshot=state["tracker"].update(fixture_sample()))
+        state.update(active=True, last_sample_at=time.time(), snapshot=state["tracker"].update(fixture_sample()))
         ai = self.backend.ai
         ai.config.update(auto_generate=True, model="fixture")
         with patch.object(ai, "generate", side_effect=OSError("规则库只读")) as generate:

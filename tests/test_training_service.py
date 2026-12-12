@@ -58,6 +58,26 @@ class BackgroundTrainingTest(unittest.TestCase):
         self.assertEqual(applied_threads, [main_thread])
         self.assertEqual(self.service.snapshot("s")["cards"][0]["progress"]["step"], 2696)
 
+    def test_second_stop_during_close_does_not_orphan_completion_or_block_removal(self):
+        self.service.start("s", 60)
+        connection = self.service.states["s"]["connection"]
+        entered, release = threading.Event(), threading.Event()
+
+        def close():
+            entered.set()
+            release.wait(2)
+
+        with patch.object(connection, "close", side_effect=close) as closing:
+            self.service.stop("s")
+            try:
+                self.assertTrue(entered.wait(1))
+                self.service.stop("s")
+            finally:
+                release.set()
+                wait_training(self.service)
+            closing.assert_called_once()
+        self.service.require_idle("s")
+
     def test_manual_health_uses_a_temporary_connection_and_keeps_last_failure_after_recovery(self):
         invalid = {"internet": {"status": "failed", "target": "https://github.com/", "detail": "TLS 验证失败"}}
         recovered = {"internet": {"status": "ok", "target": "https://github.com/", "detail": "HTTP 200"}}
