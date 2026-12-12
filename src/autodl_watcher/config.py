@@ -120,6 +120,13 @@ def _required(mapping: dict[str, Any], key: str) -> Any:  # 从配置字典读�
     return mapping[key]
 
 
+def _switch(value: Any, field: str) -> bool:
+    # 非空字符串 "false" 在 Python 中为真，空值也不能用于关闭模拟模式。
+    if not isinstance(value, bool):
+        raise ValueError(f"{field} 必须是 YAML 布尔值，请填写不带引号的 true 或 false")
+    return value
+
+
 def _resolve_path(base_dir: Path, value: str | Path) -> Path:  # 将配置中的相对路径解析为相对于配置文件目录的绝对路径。
     path = Path(value).expanduser()  # 先展开用户目录符号，再判断绝对或相对路径。
     if path.is_absolute():
@@ -160,9 +167,9 @@ def load_config(path: str | Path | None = None) -> AppConfig:  # 读取 YAML 配
             instance_uuid=str(item["instance_uuid"]),
             start_mode=str(item.get("start_mode", "gpu")),
             priority=int(item.get("priority", 100)),
-            enabled=bool(item.get("enabled", True)),
+            enabled=_switch(item.get("enabled", True), f"auto_start.targets[{index}].enabled"),
         )
-        for item in auto_start.get("targets", [])
+        for index, item in enumerate(auto_start.get("targets", []))
     )
 
     telemetry_timeout = int(telemetry.get("timeout_seconds", 20))
@@ -183,12 +190,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:  # 读取 YAML 配
             api_base_url=str(platform.get("api_base_url", "https://private.autodl.com")),
             browser_channel=str(platform.get("browser_channel", "msedge")),
             user_data_dir=_resolve_path(base_dir, platform["user_data_dir"]),
-            headless=bool(platform.get("headless", True)),
+            headless=_switch(platform.get("headless", True), "platform.headless"),
             response_timeout_seconds=int(platform.get("response_timeout_seconds", 20)),
             max_attempts=max(1, int(platform.get("max_attempts", 2))),
             retry_delay_seconds=max(0.0, float(platform.get("retry_delay_seconds", 2.0))),
             aggregation=aggregation,
-            autodl_direct=bool(platform.get("autodl_direct", True)),
+            autodl_direct=_switch(platform.get("autodl_direct", True), "platform.autodl_direct"),
             proxy_bypass_list=str(
                 platform.get( "proxy_bypass_list", "private.autodl.com;*.autodl.com;<local>", )
             ),
@@ -198,17 +205,17 @@ def load_config(path: str | Path | None = None) -> AppConfig:  # 读取 YAML 配
             timeout_seconds=telemetry_timeout,
             max_attempts=telemetry_attempts,
             retry_delay_seconds=telemetry_retry_delay,
-            only_online=bool(telemetry.get("only_online", True)),
+            only_online=_switch(telemetry.get("only_online", True), "telemetry.only_online"),
             settings_root=base_dir,
         ),
-        notification=NotificationConfig(console_enabled=notification.get("console_enabled", True),
-                                        email_enabled=_required(notification, "email_enabled"),
+        notification=NotificationConfig(console_enabled=_switch(notification.get("console_enabled", True), "notification.console_enabled"),
+                                        email_enabled=_switch(_required(notification, "email_enabled"), "notification.email_enabled"),
                                         subject_prefix=_required(notification, "subject_prefix")),
         auto_start=AutoStartConfig(
-            enabled=bool(auto_start.get("enabled", False)),
+            enabled=_switch(auto_start.get("enabled", False), "auto_start.enabled"),
             default_host=str(auto_start.get("default_host", "gpu-1")),
-            dry_run=bool(auto_start.get("dry_run", True)),
-            verify_before_start=bool(auto_start.get("verify_before_start", True)),
+            dry_run=_switch(auto_start.get("dry_run", True), "auto_start.dry_run"),
+            verify_before_start=_switch(auto_start.get("verify_before_start", True), "auto_start.verify_before_start"),
             recheck_delay_seconds=float(auto_start.get("recheck_delay_seconds", 1.0)),
             post_start_check_seconds=float(auto_start.get("post_start_check_seconds", 5.0)),
             max_starts_per_event=int(auto_start.get("max_starts_per_event", 1)),
