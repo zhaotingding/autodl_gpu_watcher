@@ -54,6 +54,31 @@ def _json_value(value):
     raise TypeError(f"无法序列化：{type(value).__name__}")
 
 
+def _display_card(card, *, full=False):
+    # 任务卡的预览、错误行和内部进度标记也可能包含原日志中的凭据。
+    public = dict(card)
+    if not full:
+        public.pop("details", None)
+        public.pop("marker", None)
+    for field in ("preview", "details", "marker"):
+        if public.get(field):
+            public[field] = excerpt(public[field])
+    progress = public.get("progress")
+    if progress and progress.get("error"):
+        public["progress"] = dict(progress, error=excerpt(progress["error"]))
+    return public
+
+
+def _full_training_snapshot(sample):
+    # 无参数快照保留旧接口的任务与日志结构，脱敏副本不回写本地解析缓存。
+    tasks = []
+    for task in sample.get("tasks", ()):
+        logs = [{key: excerpt(value) if key in {"head", "tail"} else value for key, value in log.items()}
+                for log in task.get("logs", ())]
+        tasks.append(dict(task, logs=logs))
+    return dict(sample, tasks=tasks, cards=[_display_card(card, full=True) for card in sample.get("cards", ())])
+
+
 class DesktopAI(AIService):
     def __init__(self, path, training):
         self.training = training
@@ -346,8 +371,9 @@ class DesktopBackend:
                         cards = sample.get("cards", ())
                         sample = {k: v for k, v in sample.items() if k not in {"tasks", "cards"}} | {
                             "history_count": sum(bool(card.get("history")) for card in cards),
-                            "cards": [{k: v for k, v in card.items() if k != "details"}
-                                      for card in cards if show_history or not card.get("history")]}
+                            "cards": [_display_card(card) for card in cards if show_history or not card.get("history")]}
+                    elif sample:
+                        sample = _full_training_snapshot(sample)
                     item["snapshot"] = sample
                 state["servers"].append(item)
             if view is None:
@@ -602,7 +628,7 @@ class DesktopBackend:
                         raise ValueError("所选日志没有缓存片段，请使用全文读取")
                     source = excerpt(card.get("details") or card.get("preview") or card.get("details_note") or "没有可读取的日志")
                     return {"text": source, "source": source, "path": card.get("log_path", ""), "size": None,
-                            "characters": len(source), "estimated_tokens": (len(source) + 3) // 4, "card": card,
+                            "characters": len(source), "estimated_tokens": (len(source) + 3) // 4, "card": _display_card(card),
                             "full": False, "note": card.get("details_note") or "最近采样的原文片段，停止或断连后保留上次采样内容"}
                 server_id, card = self._card(params)
                 if server_id in self._full_log_reads:
@@ -613,7 +639,8 @@ class DesktopBackend:
                 log = job()  # 同一个已认证SSH的受控全文读取，不持应用状态锁。
                 source = excerpt(log["content"])
                 return {"text": source, "source": source, "path": log["path"], "size": log.get("size"),
-                        "characters": len(source), "estimated_tokens": (len(source) + 3) // 4, "card": card, "full": True}
+                        "characters": len(source), "estimated_tokens": (len(source) + 3) // 4,
+                        "card": _display_card(card), "full": True}
             finally:
                 with self._lock:
                     self._full_log_reads.remove(server_id)
@@ -648,8 +675,10 @@ class DesktopBackend:
                 raise ValueError("请先确认发送所选训练日志及可能产生的费用")
             with self._lock:
                 server_id, card = self._card(params)
+                if not card.get("alive") or card.get("history"):
+                    raise ValueError("该任务已不在存活训练列表中，请重新选择日志")
                 config = {"max_output_tokens": DEFAULT_OUTPUT_TOKENS, **self.ai.config}
-                if (params.get("log_identity") != card.get("log_identity") or
+                if (not card.get("log_identity") or params.get("log_identity") != card["log_identity"] or
                         params.get("confirmed_settings") != {k: config[k] for k in ("base_url", "model", "protocol", "service_tier", "max_output_tokens")}):
                     raise ValueError("日志来源或模型设置已改变，请重新预览并确认")
                 identity = self.ai.generate(self.training.server(server_id), card, str(params.get("source", "")))

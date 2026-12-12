@@ -485,6 +485,9 @@ class DesktopBackendTest(unittest.TestCase):
                            k: self.backend.ai.config[k] for k in ("base_url", "model", "protocol", "service_tier")}, "max_output_tokens": 4096}}
             with self.assertRaisesRegex(ValueError, "来源或模型"):
                 self.backend.dispatch("ai.generate", dict(request, log_identity="changed"))
+            with patch.dict(card, alive=False, history=True), self.assertRaisesRegex(ValueError, "存活"):
+                self.backend.dispatch("ai.generate", request)
+            generate.assert_not_called()
             self.backend.dispatch("ai.generate", request)
             generate.assert_called_once()
             reparse.assert_called_once_with("demo")
@@ -501,6 +504,23 @@ class DesktopBackendTest(unittest.TestCase):
         self.assertGreater(result["characters"], 20000)
         self.assertNotIn("private-value", result["text"])
         self.assertEqual(result["path"], card["log_path"])
+
+    def test_log_secrets_do_not_reappear_in_card_metadata_or_error_previews(self):
+        from test_training import snapshot
+        self.backend.save_server({"id": "s", "name": "测试", "ssh_alias": "example"})
+        line = "RuntimeError: password=private-value"
+        state = self.backend.training.states["s"]
+        state["snapshot"] = state["tracker"].update(snapshot(line))
+        card = state["snapshot"]["cards"][0]
+        request = {"server_id": "s", "task_key": card["key"]}
+        cached = self.backend.dispatch("training.log", dict(request, full=False))
+        with patch.object(self.backend.training, "prepare_log_read", return_value=lambda: {
+                "path": card["log_path"], "size": len(line), "content": line}):
+            full = self.backend.dispatch("training.log", request)
+        for response in (cached, full, self.backend.snapshot("server", server_id="s"), self.backend.snapshot()):
+            self.assertNotIn("private-value", json.dumps(response, default=_json_value))
+        self.assertIn("已隐藏", full["text"])
+        self.assertIn("private-value", card["details"])  # 脱敏只发生在展示边界，原始解析证据仍在。
 
     def test_auto_rule_save_failure_pauses_without_a_second_attempt(self):
         from test_training import snapshot as fixture_sample

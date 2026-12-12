@@ -858,41 +858,107 @@ function openDialog(title, content) {
 }
 
 async function showTrainingLog(server, card, explain = false) {
-  const choices = (card.log_sources || []).map((source) => source.path);
+  const choices = (card.log_sources || []).map(source => source.path);
   if (card.log_path && !choices.includes(card.log_path)) choices.unshift(card.log_path);
+  const picker = explain && choices.length
+    ? `<div class="toolbar">${select("log-path", "训练日志", choices.map(path => [path, path]), card.log_path)}
+        ${button("reload-log", "读取所选日志")}</div>` : "";
+  const preview = explain
+    ? `<textarea id="rule-source" aria-label="发送给AI的日志内容" spellcheck="false" hidden></textarea>
+       <div class="form-actions">${button("generate-rule", "生成并应用规则（会产生费用）", 'class="primary" disabled')}</div>`
+    : '<pre class="detail-pre" hidden></pre>';
   openDialog(`${card.name} · PID ${card.pid} · ${explain ? "生成监控规则" : "训练原日志"}`,
-    `<div class="detail-meta">${escapeHtml(card.log_path || "未找到训练日志")}</div><div class="empty-state">${explain ? "正在通过现有 SSH 会话读取所选日志…" : "正在读取最近采样的日志片段…"}</div>`);
-  const generation = state.dialogGeneration;
-  const response = await call("training.log", { server_id: server.id, task_key: card.key, log_path: card.log_path || "", full: explain });
-  if (!$("#detail-dialog").open || generation !== state.dialogGeneration) return;
-  renderLogDialog(server, card, response, explain ? choices : [], explain);
-}
+    `${picker}<p class="detail-meta"></p><p class="warning-text" role="status"></p>${preview}`);
 
-function renderLogDialog(server, card, result, choices, explain) {
-  const text = result.text ?? result.source ?? "";
-  const path = result.path || card.log_path || "";
-  const info = `${path} · ${result.note ? `${result.note} · ` : ""}${number(result.characters ?? text.length)} 字符${explain ? ` · 约 ${number(result.estimated_tokens ?? Math.ceil(text.length / 3))} Token` : ""}`;
-  $("#dialog-content").innerHTML = `${choices.length ? `<div class="toolbar"><label for="log-path">训练日志</label><select id="log-path">${choices.map((value) => `<option value="${escapeHtml(value)}" ${value === path ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}</select>${button("reload-log", "读取所选日志")}</div>` : ""}<p class="detail-meta">${escapeHtml(info)}</p>${explain ? `<textarea id="rule-source" aria-label="发送给AI的日志内容" spellcheck="false">${escapeHtml(text)}</textarea><p class="form-note">核对完整日志后生成规则。调用会发送上面的内容并产生费用，后续监控复用已生成的规则。</p><div class="form-actions">${button("generate-rule", "生成并应用规则（会产生费用）", 'class="primary"')}</div>` : `<pre class="detail-pre">${escapeHtml(text || card.details || "没有可读日志")}</pre>`}`;
-  $("#reload-log")?.addEventListener("click", async (event) => {
+  const dialog = $("#detail-dialog");
+  const content = $("#dialog-content");
+  const metadata = $(".detail-meta", content);
+  const feedback = $('[role="status"]', content);
+  const editor = $("#rule-source", content);
+  const paths = $("#log-path", content);
+  const reload = $('[data-action="reload-log"]', content);
+  const generate = $('[data-action="generate-rule"]', content);
+  const generation = state.dialogGeneration;
+  const current = () => dialog.open && generation === state.dialogGeneration;
+  const selectedPath = () => paths?.value || card.log_path || "";
+  let loaded = null;
+
+  function setBusy(working) {
+    if (paths) paths.disabled = reload.disabled = working;
+    if (!generate) return;
+    const ready = !working && loaded?.full && loaded.path === selectedPath();
+    generate.disabled = !ready || !editor.value.trim();
+    editor.readOnly = !ready;
+  }
+
+  function updatePreview() {
+    setBusy(false);
+    feedback.textContent = editor.readOnly ? "请先读取所选日志，再核对待发送的内容。" : "";
+    if (loaded) {
+      const size = loaded.size == null ? "" : ` · 文件 ${number(loaded.size)} 字节`;
+      const count = editor.value.length;
+      metadata.textContent = `${loaded.path}${size} · 待发送 ${number(count)} 字符 · 约 ${number(Math.ceil(count / 4))} Token`;
+    }
+  }
+
+  async function readLog() {
+    const path = selectedPath();
+    setBusy(true);
+    feedback.textContent = explain ? "正在读取所选日志…" : "正在读取最近采样的日志片段…";
     try {
-      const generation = state.dialogGeneration;
-      const response = await call("training.log", { server_id: server.id, task_key: card.key, log_path: $("#log-path").value, full: true }, event.currentTarget);
-      if ($("#detail-dialog").open && generation === state.dialogGeneration) renderLogDialog(server, card, response, choices, explain);
-    } catch (_) { /* 读取失败保留已显示日志，具体原因由call显示。 */ }
-  });
-  $("#generate-rule")?.addEventListener("click", async (event) => {
+      const result = await call("training.log", { server_id: server.id, task_key: card.key, log_path: path, full: explain });
+      if (!current()) return;
+      if (explain) {
+        if (!result.full || result.path !== path) throw new Error("返回的日志与所选文件不符，请重新读取。");
+        loaded = result;
+        editor.value = result.text;
+        editor.hidden = false;
+        updatePreview();
+      } else {
+        metadata.textContent = [result.path, result.note].filter(Boolean).join(" · ");
+        feedback.textContent = "";
+        const output = $("pre", content);
+        output.textContent = result.text || "没有可读日志";
+        output.hidden = false;
+      }
+    } catch (error) {
+      if (!current()) return;
+      loaded = null;
+      feedback.textContent = error.message || String(error);
+    } finally {
+      if (current()) setBusy(false);
+    }
+  }
+
+  paths?.addEventListener("change", updatePreview);
+  reload?.addEventListener("click", readLog);
+  editor?.addEventListener("input", updatePreview);
+  generate?.addEventListener("click", async () => {
+    // 选择、预览和二次确认绑定同一文件。读取失败或对话框已切换时禁止发送。
+    if (!loaded?.full || loaded.path !== selectedPath()) return;
+    const source = editor.value;
+    setBusy(true);
     try {
-      const source = $("#rule-source").value;
       const { settings } = await call("ai.settings");
-      const scope = { base_url: settings.base_url, model: settings.model, protocol: settings.protocol, service_tier: settings.service_tier, max_output_tokens: settings.max_output_tokens };
-      if (!await confirmAction("生成并应用监控规则", `${server.name} · PID ${card.pid}\n${path}\n${scope.base_url} · ${scope.model} · ${scope.service_tier} · 输出上限 ${scope.max_output_tokens} Token\n确认发送所选 ${number(source.length)} 字符日志？新请求可能产生费用。`)) return;
-      const outcome = await call("ai.generate", { server_id: server.id, task_key: card.key, log_path: path, source,
-        log_identity: result.card.log_identity, confirmed_settings: scope, confirmed: true }, event.currentTarget);
+      if (!current()) return;
+      const scope = { base_url: settings.base_url, model: settings.model, protocol: settings.protocol,
+        service_tier: settings.service_tier, max_output_tokens: settings.max_output_tokens };
+      const confirmed = await confirmAction("生成并应用监控规则",
+        `${server.name} · PID ${card.pid}\n${loaded.path}\n${scope.base_url} · ${scope.model} · ${scope.service_tier} · 输出上限 ${scope.max_output_tokens} Token\n确认发送所选 ${number(source.length)} 字符日志？新请求可能产生费用。`);
+      if (!confirmed || !current()) return;
+      const outcome = await call("ai.generate", { server_id: server.id, task_key: card.key, log_path: loaded.path, source,
+        log_identity: loaded.card.log_identity, confirmed_settings: scope, confirmed: true });
+      if (!current()) return;
       toast(outcome.message);
-      $("#detail-dialog").close();
+      dialog.close();
       await refresh();
-    } catch (_) { /* 生成失败保留待发送内容供用户修正。 */ }
+    } catch (error) {
+      if (current()) feedback.textContent = error.message || String(error);
+    } finally {
+      if (current()) setBusy(false);
+    }
   });
+  await readLog();
 }
 
 function selectedServer() {

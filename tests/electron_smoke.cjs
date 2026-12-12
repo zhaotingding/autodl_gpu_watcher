@@ -308,6 +308,54 @@ async function run() {
     })()`)
     assert.ok(trainingView[0] && trainingView[1]===90 && trainingView[2]>=290 && trainingView[3] && trainingView[4]==='137' && trainingView[5], '训练快照刷新丢失阅读状态 '+JSON.stringify(trainingView))
     assert.deepEqual(trainingView.slice(6), [true,true], 'SSH 重启后的缓存标记没有随新样本更新')
+    // 只替换日志读取与收费请求。实际点击预览窗口的选择、重读和确认控件。
+    const ruleDialog = await evaluate(`(async () => {
+      const originalCall=call, originalConfirm=confirmAction
+      const card={key:'boot:4:5',pid:4,name:'日志选择测试',alive:true,log_path:'/a.log',
+        log_sources:[{path:'/a.log'},{path:'/b.log'}]}
+      const reads=[], requests=[], prompts=[]
+      let fail=true, approve=false
+      const flush=()=>new Promise(resolve=>setTimeout(resolve,0))
+      try {
+        call=async (method, params)=>{
+          if (method==='training.log') {
+            reads.push(params.log_path)
+            if (params.log_path==='/b.log' && fail) throw new Error('模拟读取失败')
+            return {full:true,path:params.log_path,text:'content '+params.log_path,size:14,
+              card:{log_identity:'file-'+params.log_path}}
+          }
+          if (method==='ai.settings') return {settings:{base_url:'https://fixture.invalid',model:'fixture'}}
+          if (method==='ai.generate') { requests.push(params);return {message:'模拟生成完成'} }
+          throw new Error('非预期操作 '+method)
+        }
+        confirmAction=async (title,message)=>{prompts.push(message);return approve}
+        await showTrainingLog(selectedServer(),card,true)
+        const pick=document.querySelector('#log-path')
+        const reload=()=>document.querySelector('[data-action=reload-log]').click()
+        const send=()=>document.querySelector('[data-action=generate-rule]')
+        pick.value='/b.log';pick.dispatchEvent(new Event('change',{bubbles:true}))
+        const blockedBeforeRead=send().disabled
+        reload();await flush()
+        const blockedAfterFailure=send().disabled && document.querySelector('#dialog-content').textContent.includes('模拟读取失败')
+        fail=false;reload();await flush()
+        const preview=document.querySelector('#rule-source').value
+        send().click();await flush()
+        const cancelled=requests.length===0 && document.querySelector('#detail-dialog').open
+        approve=true;send().click();send()?.click();await flush()
+        return {reads,blockedBeforeRead,blockedAfterFailure,preview,cancelled,prompts,requests}
+      } finally {
+        call=originalCall;confirmAction=originalConfirm
+        if(document.querySelector('#detail-dialog').open) document.querySelector('#detail-dialog').close()
+      }
+    })()`)
+    assert.deepEqual(ruleDialog.reads, ['/a.log','/b.log','/b.log'])
+    assert.ok(ruleDialog.blockedBeforeRead && ruleDialog.blockedAfterFailure && ruleDialog.cancelled)
+    assert.equal(ruleDialog.preview,'content /b.log')
+    assert.equal(ruleDialog.prompts.length,2)
+    assert.equal(ruleDialog.requests.length,1)
+    assert.equal(ruleDialog.requests[0].log_path,'/b.log')
+    assert.equal(ruleDialog.requests[0].log_identity,'file-/b.log')
+    assert.equal(ruleDialog.requests[0].source,ruleDialog.preview)
     await evaluate("document.querySelector('[data-action=server-settings]').click()")
     await wait(() => evaluate("!!document.querySelector('#server-pinned')"), '连接设置入口未打开。')
     await evaluate("document.querySelector('#server-pinned').click()")

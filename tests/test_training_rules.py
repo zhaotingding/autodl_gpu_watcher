@@ -187,8 +187,15 @@ class RuleAutomationTest(unittest.TestCase):
         self.path.write_text(json.dumps({'base_url':'https://example.com/v1','model':'test','auto_generate':True}))
         self.service=TrainingService(queue.Queue())
         self.ai=self.desktop_ai();self.service.ai=self.ai
-        self.server=TrainingServer('s','s','host');self.service.register(self.server)
-        state=self.service.states['s'];state['active']=True;state['snapshot']=state['tracker'].update(snapshot(LINE))
+        self.server = TrainingServer("s", "s", "host")
+        self.accept_sample(self.server)
+
+    def accept_sample(self, server):
+        # 经过正式收样入口，连同本次启动的采样时间一起登记；测试不调度真实 SSH。
+        self.service.register(server)
+        self.service.start(server.id, 60)
+        self.service.receive((server.id, self.service.status(server.id)["generation"], snapshot(LINE), ""))
+        wait_training(self.service)
 
     def tearDown(self):self.temp.cleanup()
 
@@ -265,8 +272,7 @@ class RuleAutomationTest(unittest.TestCase):
 
     def test_global_config_applies_to_new_server_but_rules_do_not_cross(self):
         self.ai.config["prompt"] = "提取新指标FID与所有验证数据集"
-        other=TrainingServer('b','4090','other');self.service.register(other)
-        state=self.service.states['b'];state['active']=True;state['snapshot']=state['tracker'].update(snapshot(LINE))
+        self.accept_sample(TrainingServer("b", "4090", "other"))
         with patch.object(self, 'analyze',return_value={'profile':PROFILE}) as api:
             self.ai.tick();self.wait();self.ai.tick();self.wait()
             self.assertEqual(api.call_count,2)
