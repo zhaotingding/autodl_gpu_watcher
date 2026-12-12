@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 DEFAULT_ENVIRONMENT = "auto-gpu"  # 无显式参数时固定使用项目环境，不继承其他项目。
@@ -76,23 +77,23 @@ def start(arguments=None):
     env = launch_environment(root, name, manager)
     command = [manager, "run", "-n", name, "--no-capture-output", "python", "-s", str(entry)]
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    result = subprocess.run([*command, "--check-environment"], cwd=root, env=env,
-                            capture_output=True, text=True, encoding="utf-8", errors="replace",
-                            timeout=60, creationflags=flags, close_fds=True)
+    # Windows 的 Conda 激活脚本会在 TEMP 中使用带随机数的文件名。连点时两次激活可能同名。
+    # 每次只激活一次，由通过检查的解释器交接桌面。启动器退出前即可回收本次临时目录。
+    with tempfile.TemporaryDirectory(prefix="autodl-conda-") as activation:
+        env["AUTODL_LAUNCHER_TEMP"] = env.get("TEMP", "")
+        env["TEMP"] = activation
+        result = subprocess.run([*command, "--launch-checked", *forwarded], cwd=root, env=env,
+                                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=60, creationflags=flags, close_fds=True)
     if result.returncode:
         raise LaunchError((result.stderr or result.stdout).strip() or "Conda环境检查失败")
     try:
         actual = json.loads(result.stdout)
     except ValueError:
-        raise LaunchError("Conda环境检查未返回有效结果：" + result.stdout[-1000:]) from None
-    if actual.get("environment") != name:
-        raise LaunchError("Conda实际选择的环境与指定名称不一致，已停止启动。")
-    interpreter = actual.get("python")
-    if isinstance(interpreter, str) and Path(interpreter).is_absolute():
-        env["AUTODL_PREFLIGHT_PYTHON"] = interpreter
-    subprocess.Popen([*command, *forwarded], cwd=root, env=env, stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     creationflags=flags, close_fds=True)  # GUI异常写入自己的startup.log；启动器不常驻。
+        raise LaunchError("Conda 未返回有效的桌面启动结果。") from None
+    if (not isinstance(actual, dict) or actual.get("environment") != name
+            or type(actual.get("pid")) is not int or actual["pid"] <= 0):
+        raise LaunchError("未确认项目环境已交接桌面进程，请查看 .ui/startup.log。")
 
 
 def main():

@@ -100,19 +100,66 @@ class CondaLauncherTest(unittest.TestCase):
                         self.start([])
                     spawn.assert_not_called()  # 缺环境或依赖时不启动业务，也不悄悄换环境。
 
-    def test_success_checks_then_launches_same_conda_with_forwarded_options(self):
-        report = subprocess.CompletedProcess([], 0, stdout=json.dumps({"environment": "auto-gpu", "python": sys.executable}), stderr="")
-        with patch("subprocess.run", return_value=report) as check, patch("subprocess.Popen") as spawn:
-            self.start(["--debug"])
-        expected = [str(self.manager.resolve()), "run", "-n", "auto-gpu", "--no-capture-output",
-                    "python", "-s", str(self.root / "tools/gui_entry.py")]
-        self.assertEqual(check.call_args.args[0], [*expected, "--check-environment"])
-        self.assertEqual(spawn.call_args.args[0], [*expected, "--debug"])
-        self.assertEqual(spawn.call_args.kwargs["env"]["AUTODL_PREFLIGHT_PYTHON"], sys.executable)
-        self.assertEqual(check.call_args.kwargs["env"], spawn.call_args.kwargs["env"])
-        self.assertEqual(spawn.call_args.kwargs["cwd"], self.root)
+    def test_two_launches_use_separate_conda_temp_files_and_one_activation_each(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        ready = threading.Barrier(2)
+        folders = set()
+        def activate(command, *, env, **kwargs):
+            folder = Path(env["TEMP"])
+            self.assertTrue(folder.is_dir())
+            self.assertNotEqual(folder, self.root)
+            folders.add(folder)
+            ready.wait(timeout=3)
+            # 两个 cmd 都生成相同的 RANDOM 值，仍应能独立完成激活。
+            with (folder / "__conda_tmp_123.txt").open("x") as stream:
+                stream.write("fixture")
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"environment": "auto-gpu", "pid": 123}), stderr="")
+
+        with patch.dict(os.environ, TEMP=str(self.root)), patch("subprocess.run", side_effect=activate) as check, \
+                patch("subprocess.Popen") as spawn, ThreadPoolExecutor(2) as pool:
+            list(pool.map(self.start, [["--debug"], ["--debug"]]))
+        self.assertEqual(len(folders), 2)
+        self.assertTrue(all(not path.exists() for path in folders))
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(check.call_args.args[0], [str(self.manager.resolve()), "run", "-n", "auto-gpu", "--no-capture-output",
+                         "python", "-s", str(self.root / "tools/gui_entry.py"), "--launch-checked", "--debug"])
+        spawn.assert_not_called()
+
+    def test_checked_handoff_uses_activated_python_and_restores_original_temp(self):
+        from contextlib import redirect_stdout
+        import io
+        source = Path(__file__).resolve().parents[1] / "tools/gui_entry.py"
+        entry = runpy.run_path(str(source))["main"]
+        args = [str(source), "--launch-checked", "--debug"]
+        report = {"environment": "auto-gpu", "python": sys.executable}
+        with patch.dict(os.environ, AUTODL_LAUNCHER_TEMP=str(self.root), TEMP="activation-only",
+                        AUTODL_CONDA_ENV="auto-gpu", AUTODL_APP_ROOT=str(self.root)), \
+                patch.object(sys, "argv", args), patch("autodl_watcher.launcher.check_environment", return_value=report), \
+                patch("subprocess.Popen") as spawn, redirect_stdout(io.StringIO()) as output:
+            spawn.return_value.pid = 456
+            entry()
+        self.assertEqual(json.loads(output.getvalue()), {"environment": "auto-gpu", "pid": 456})
+        self.assertEqual(spawn.call_args.args[0], [sys.executable, "-s", str(source), "--debug"])
+        env = spawn.call_args.kwargs["env"]
+        self.assertEqual(env["AUTODL_PREFLIGHT_PYTHON"], sys.executable)
+        self.assertEqual(env["TEMP"], str(self.root))
+        self.assertNotIn("AUTODL_LAUNCHER_TEMP", env)
+        self.assertEqual(env["AUTODL_APP_ROOT"], str(self.root))
+        self.assertEqual(spawn.call_args.kwargs["cwd"], source.parents[1])
         self.assertEqual(spawn.call_args.kwargs["stdin"], subprocess.DEVNULL)
         spawn.return_value.wait.assert_not_called()  # 启动器交接后退出，不再常驻一个调度循环。
+
+    def test_failed_environment_check_cannot_handoff_to_another_interpreter(self):
+        source = Path(__file__).resolve().parents[1] / "tools/gui_entry.py"
+        entry = runpy.run_path(str(source))["main"]
+        with patch.object(sys, "argv", [str(source), "--launch-checked"]), \
+                patch("autodl_watcher.launcher.check_environment", side_effect=RuntimeError("缺少项目依赖")), \
+                patch("subprocess.Popen") as spawn:
+            with self.assertRaisesRegex(SystemExit, "缺少项目依赖"):
+                entry()
+            spawn.assert_not_called()
 
     @unittest.skipUnless(os.name == "nt", "Windows无控制台错误消息")
     def test_main_returns_failure_and_displays_install_guidance(self):

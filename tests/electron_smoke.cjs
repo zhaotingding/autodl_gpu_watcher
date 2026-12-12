@@ -42,7 +42,8 @@ async function run() {
     process.platform === 'win32' ? 'python.exe' : 'bin/python'))
   assert.ok(python && path.isAbsolute(python), '请通过项目Conda环境运行本测试，或明确设置AUTODL_PYTHON。')
   const isolated = await fs.mkdtemp(path.join(os.tmpdir(), 'autogpu-electron-'))
-  const launcherMode = process.argv.includes('--launcher')
+  const stagedLauncher = process.argv.includes('--staged-launcher')
+  const launcherMode = stagedLauncher || process.argv.includes('--launcher')
   const sourceMode = process.argv.includes('--source-entry')
   assert.ok(!(launcherMode && sourceMode), '请选择一种启动入口验收。')
   const junctions = []
@@ -57,8 +58,9 @@ async function run() {
   if (launcherMode) {
     assert.equal(process.platform, 'win32', '轻量EXE入口验收仅适用Windows。')
     executable = path.join(isolated, 'AutoDLWatcher.exe')
-    await fs.copyFile(path.join(root, 'AutoDLWatcher.exe'), executable)
-    for (const name of ['src', 'tools']) {
+    const launcherRoot = stagedLauncher ? path.join(root, '.tools', 'build', 'launcher') : root
+    await fs.copyFile(path.join(launcherRoot, 'AutoDLWatcher.exe'), executable)
+    for (const name of ['src', 'tools', 'desktop']) {
       const junction = path.join(isolated, name)
       await fs.symlink(path.join(root, name), junction, 'junction')
       junctions.push({ path: junction, target: path.join(root, name) })
