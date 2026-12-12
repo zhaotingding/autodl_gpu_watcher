@@ -36,6 +36,7 @@ _ANSI_BRIGHT_RED = "\033[91m"
 _ANSI_BRIGHT_GREEN = "\033[92m"
 _ANSI_RESET = "\033[0m"
 _POWER_ON_CONFIRM_GRACE_SECONDS = 120
+_UNCONFIRMED_START = "开机结果待确认，仅查询原实例"
 
 def _enable_ansi_colors() -> None:  # 在 Windows 控制台中启用 ANSI 转义序列，使开机触发行能够显示颜色。
     if os.name != "nt":
@@ -292,8 +293,13 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
 
                 if selected_auto_start.enabled and not stop_requested():
                     results = []
-                    if starter.pending_switch:  # 关机后的状态推进不依赖 evaluator 再次触发。
-                        if not occupancy.account_occupancy_conflict and not occupancy.occupancy_identity_unresolved and not fresh_occupancy_positive and not (occupancy.owned_instances and not selected_account_clear) and not pending_start:  # 旧记录可覆盖，证据冲突仍阻断。
+                    if starter.pending_switch:
+                        # 结果不明时只查询原实例，即使已看到本人占用也需确认启动模式。
+                        if starter.unconfirmed_start or not (
+                            occupancy.account_occupancy_conflict or occupancy.occupancy_identity_unresolved
+                            or fresh_occupancy_positive or (occupancy.owned_instances and not selected_account_clear)
+                            or pending_start
+                        ):
                             result = starter.continue_switch(stop_requested)
                             if result is not None:
                                 results.append(result)
@@ -337,6 +343,9 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
                 elif starter.quota_blocked is not None:
                     level = "error"
                     action_text = "额度不足，暂停自动开机"
+                elif starter.unconfirmed_start:
+                    level = "error"
+                    action_text = _UNCONFIRMED_START
                 elif occupancy.account_occupancy_conflict:
                     level = "error"
                     action_text = "占用证据冲突，暂停开机并复核"
@@ -420,14 +429,16 @@ def run_monitor(config, args, config_path, parser):  # 独立监控入口，保�
                 if not platform_session_verified:  # 后续入口或数据故障不否定本轮已成功的会话核验。
                     emit_session("unknown", f"平台请求异常，无法确认会话：{exc}")
                 now = datetime.now()  # 页面/API 慢、超时、429、5xx 都属于数据采集瞬时故障。 不弹登录窗口，不修改本人占用状态，也绝不发送开机请求。
-                write_worker_line(_red_terminal_text(f"[{now:%H:%M:%S}] 监控{monitor_entry} | 本轮采集暂时失败 | 动作：{retry_action}：{exc}"))
+                action = _UNCONFIRMED_START if starter.unconfirmed_start else retry_action
+                write_worker_line(_red_terminal_text(f"[{now:%H:%M:%S}] 监控{monitor_entry} | 本轮采集暂时失败 | 动作：{action}：{exc}"))
             except Exception as exc:
                 if args.ui:
                     emit_gpu_samples([], [], config.monitor.stale_after_seconds, "本轮采集不可用")
                 if not platform_session_verified:
                     emit_session("unknown", f"主机接口核验失败，无法确认会话：{exc}")
                 now = datetime.now()  # 本轮任意环节抛异常时报告当前状态，不中断循环。
-                write_worker_line(_red_terminal_text(f"[{now:%H:%M:%S}] 监控{monitor_entry} | 本轮采集失败 | 动作：等待重试：{exc}"))
+                action = _UNCONFIRMED_START if starter.unconfirmed_start else "等待重试"
+                write_worker_line(_red_terminal_text(f"[{now:%H:%M:%S}] 监控{monitor_entry} | 本轮采集失败 | 动作：{action}：{exc}"))
 
             cycles += 1  # 控制循环间隔：睡眠到距离上次开始正好 poll_seconds
             if args.max_cycles and cycles >= args.max_cycles:

@@ -9,6 +9,7 @@ from .session import write_worker_line
 from .collectors import (
     PlatformAuthenticationError,
     PlatformBrowserCollector,
+    PlatformTransientError,
     TelemetryApiCollector,
     filter_samples_to_platform_candidates,
 )
@@ -108,9 +109,9 @@ class AutoStartCoordinator:  # 自动开机协调器。
         self.platform = platform      # 平台采集器（用于二次确认）
         self.telemetry = telemetry    # Telemetry 采集器（用于二次确认）
         self.convert_no_gpu = convert_no_gpu  # 固定入口显式启用无卡转有卡。
-        self.pending_switch: AutoStartTarget | None = None  # 关机受理后锁定原实例 UUID。
+        self.pending_switch: AutoStartTarget | None = None  # 切换中或开机结果不明时锁定原实例。
         self._pending_alert: AvailabilityAlert | None = None
-        self._switch_power_on_sent = False  # 响应丢失时不重复发送有卡开机。
+        self.unconfirmed_start: StartAttemptResult | None = None
         self._switch_shutdown_sent = False  # 其它入口先释放额度时，原目标尚未发送关机。
         self._released_no_gpu: dict[str, str] = {}  # 已发关机的其它 UUID 与入口；响应丢失也不重复发送。
         self._quota_blocked: StartAttemptResult | None = None  # 明确租户额度拒绝后保持暂停，用户重启监控才解除。
@@ -119,10 +120,20 @@ class AutoStartCoordinator:  # 自动开机协调器。
     def quota_blocked(self) -> StartAttemptResult | None:  # 只读公开额度拒绝，主循环据此显示暂停状态。
         return self._quota_blocked
 
+    def _power_request(self, path, payload):
+        response = self.platform.post_api_json(path, payload)
+        # 缺少业务码时，无法区分请求已受理与明确拒绝。
+        code = response.get("code") if isinstance(response, dict) else None
+        if not isinstance(code, str) or not code.strip():
+            raise PlatformTransientError("电源响应缺少有效业务码，受理结果未确认")
+        return response
+
     def attempt(self, alert: AvailabilityAlert, stop_requested: Callable[[], bool] = lambda: False,
                 target_override: AutoStartTarget | None = None) -> StartAttemptResult:  # 执行一次自动开机尝试。
         if self._quota_blocked is not None:
             return self._quota_blocked  # 保留原实例和拒绝证据，不能换目标绕过租户额度。
+        if self.unconfirmed_start is not None:
+            return self.unconfirmed_start  # 新空位或其它入口都不能覆盖待核验的开机请求。
         target = target_override or select_target( self.config, alert.host, platform_slots=alert.platform_slots, )
         if target is None:
             return StartAttemptResult(
@@ -275,7 +286,7 @@ class AutoStartCoordinator:  # 自动开机协调器。
                 self._switch_shutdown_sent = True
                 self._pending_alert = alert
                 try:
-                    response = self.platform.post_api_json(  # 私有云页面对无卡实例使用 release=now。
+                    response = self._power_request(  # 私有云页面对无卡实例使用 release=now。
                         "/api/v2/instance/power_off", {"instance_uuid": target.instance_uuid, "release": "now"})
                 except (PlatformAuthenticationError, PowerConfirmationError):
                     self.pending_switch = None
@@ -316,27 +327,29 @@ class AutoStartCoordinator:  # 自动开机协调器。
             return StartAttemptResult("cancelled", alert.host, target.instance_uuid, target.machine_name, "监控已请求停止。")
         if self.convert_no_gpu:
             self.pending_switch, self._pending_alert = target, alert  # 目标初始已关机也必须锁定；开机响应丢失后只读确认。
-        if self.convert_no_gpu or target_override is not None:
-            self._switch_power_on_sent = True  # 请求可能到达服务端，即使稍后网络报错也不盲目重发。
         try:
-            response = self.platform.post_api_json(  # 这里才是真正改变平台状态的开机请求，前面均为选择或只读检查。
+            response = self._power_request(
                 "/api/v2/instance/power_on",
                 { "instance_uuid": target.instance_uuid, "start_mode": target.start_mode, },
             )
         except (PlatformAuthenticationError, PowerConfirmationError):
-            self._switch_power_on_sent = False
+            raise
+        except Exception:
+            # 普通开机与无卡转换共用只读核验，原始异常仍交给主循环报告。
+            self.pending_switch, self._pending_alert = target, alert
+            self.unconfirmed_start = StartAttemptResult(
+                "gpu_start_uncertain", alert.host, target.instance_uuid, target.machine_name,
+                "开机结果待确认，仅查询原实例。请核对控制台后再决定是否重新开始监控。")
             raise
         code = str(response.get("code", ""))  # HTTP 成功不等于业务成功，还要检查 AutoDL 的业务 code。
         msg = str(response.get("msg", ""))
         if code == "GpuStockReqNum":  # 此业务码已由真实接口确认，不能像瞬时故障一样持续重试。
-            self._switch_power_on_sent = False
             self._quota_blocked = StartAttemptResult(
                 "quota_blocked", alert.host, target.instance_uuid, target.machine_name,
                 "额度不足：租户GPU开机请求被拒绝，已暂停自动开机；处理额度后请手动重新开始监控。",
                 code, msg or None, platform_free_before, platform_total_before)
             return self._quota_blocked
         if code != "Success":
-            self._switch_power_on_sent = False  # 明确业务拒绝后允许下轮重新检查。
             return StartAttemptResult(  # AutoDL 拒绝了请求（可能是并发冲突或权限不足）
                 status="request_failed",
                 host=alert.host,
@@ -383,7 +396,7 @@ class AutoStartCoordinator:  # 自动开机协调器。
     def _finish_switch(self) -> None:  # 已受理或已观测到有卡运行时，统一释放本次切换状态。
         self.pending_switch = None  # 解除原实例锁，允许后续新的调度。
         self._pending_alert = None  # 旧空闲事件不再用于继续切换。
-        self._switch_power_on_sent = False  # 仅成功收尾后清除本次开机请求标记。
+        self.unconfirmed_start = None
         self._switch_shutdown_sent = False  # 与原目标关机请求同步清理。
         self._released_no_gpu.clear()  # 完成切换后不把其它实例的释放记录带入下一次。
 
@@ -429,7 +442,7 @@ class AutoStartCoordinator:  # 自动开机协调器。
                 self.pending_switch, self._pending_alert = target, alert  # 即使目标原本关机，也固定等待本次释放流程。
                 self._released_no_gpu[uuid] = name  # 请求前记录，网络超时后只查询状态，不重发。
                 try:
-                    response = self.platform.post_api_json(
+                    response = self._power_request(
                         "/api/v2/instance/power_off", {"instance_uuid": uuid, "release": "now"})
                 except (PlatformAuthenticationError, PowerConfirmationError):
                     del self._released_no_gpu[uuid]  # 明确未认证，平台未受理本次请求。
@@ -462,6 +475,13 @@ class AutoStartCoordinator:  # 自动开机协调器。
             return None
         state = self.platform.get_instance_state(target.instance_uuid, target.machine_name)  # 只追踪原 UUID 和入口。
         status, mode = state["status"], state["start_mode"]
+        if self.unconfirmed_start is not None:
+            if status != "running" or mode != target.start_mode:
+                return self.unconfirmed_start
+            self._finish_switch()
+            return StartAttemptResult("gpu_start_observed" if mode == "gpu" else "start_observed",
+                                      alert.host, target.instance_uuid, target.machine_name,
+                                      f"已核对原实例，运行模式为 {mode}。")
         if status == "shutting_down" or (status == "running" and mode == "non_gpu" and self._switch_shutdown_sent):
             return StartAttemptResult("shutdown_pending", alert.host, target.instance_uuid,
                                       target.machine_name, "等待无卡实例完全关机。")
@@ -475,9 +495,6 @@ class AutoStartCoordinator:  # 自动开机协调器。
         if status != "shutdown" and not (status == "running" and mode == "non_gpu" and not self._switch_shutdown_sent):
             return StartAttemptResult("instance_state_blocked", alert.host, target.instance_uuid,
                                       target.machine_name, f"实例状态为 {status}/{mode}；已发送关机，不重复操作，等待人工核查。")
-        if self._switch_power_on_sent:  # 上次响应不明，继续只读观察，不重复 power_on。
-            return StartAttemptResult("gpu_start_uncertain", alert.host, target.instance_uuid,
-                                      target.machine_name, "有卡开机响应未确认；等待状态变化或人工核查。")
         result = self.attempt(alert, stop_requested, target_override=target)  # 再次核对空位和显存，不允许换到另一实例。
         if result.status == "request_accepted":
             self._finish_switch()  # 与直接开机的成功路径共用同一收尾。
@@ -502,7 +519,8 @@ def format_start_result(result: StartAttemptResult) -> str:  # 将开机尝试�
         "shutdown_uncertain": "关机请求结果待确认",
         "shutdown_pending": "等待无卡实例关机",
         "gpu_start_observed": "已观测到同一实例有卡启动",
-        "gpu_start_uncertain": "有卡开机请求结果待确认",
+        "gpu_start_uncertain": "开机结果待确认",
+        "start_observed": "已观测到原实例启动",
         "shutdown_failed": "无卡关机请求失败",
         "instance_state_blocked": "实例状态不允许开机",
         "cancelled": "已取消操作",

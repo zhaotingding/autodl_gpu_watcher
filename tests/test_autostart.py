@@ -378,6 +378,32 @@ class NoGpuConversionTest(unittest.TestCase):
         self.platform.post_api_json.assert_called_once_with(
             "/api/v2/instance/power_on", {"instance_uuid": "instance-1", "start_mode": "gpu"})
 
+    def test_regular_lost_reply_holds_original_target_until_running_is_observed(self):
+        self.platform.collect.return_value = [self.before]
+        self.platform.get_instance_state.return_value = {
+            "status": "shutdown", "start_mode": "gpu", "host_account_gpu_clear": True}
+        self.platform.post_api_json.side_effect = TimeoutError("lost response")
+        starter = AutoStartCoordinator(self.config, self.monitor, self.platform, self.telemetry)
+        with self.assertRaises(TimeoutError):
+            starter.attempt(self.alert)
+        self.assertEqual(starter.pending_switch, self.first)
+        self.assertEqual(starter.attempt(self.alert, target_override=self.second).status, "gpu_start_uncertain")
+        self.assertEqual(starter.continue_switch().status, "gpu_start_uncertain")
+        self.platform.get_instance_state.return_value = {"status": "running", "start_mode": "gpu"}
+        self.assertEqual(starter.continue_switch().status, "gpu_start_observed")
+        self.assertIsNone(starter.pending_switch)
+        self.platform.post_api_json.assert_called_once()
+
+    def test_missing_shutdown_receipt_keeps_the_target_locked(self):
+        self.platform.collect.return_value = [self.before]
+        self.platform.get_instance_state.return_value = {
+            "status": "running", "start_mode": "non_gpu", "host_account_gpu_clear": True}
+        self.platform.post_api_json.return_value = {"code": None}
+        starter = self._starter()
+        self.assertEqual(starter.attempt(self.alert).status, "shutdown_uncertain")
+        self.assertEqual(starter.continue_switch().status, "shutdown_pending")
+        self.platform.post_api_json.assert_called_once()
+
     def test_quota_rejection_blocks_further_regular_gpu_requests_until_restart(self):
         self.platform.collect.return_value = [self.before]
         self.platform.get_instance_state.return_value = {

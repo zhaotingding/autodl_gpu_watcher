@@ -257,6 +257,37 @@ class MonitorLoopTest(unittest.TestCase):
                         self.assertIn("二次确认未通过", output.getvalue())
                         self.assertTrue(phase["off"])
 
+    def test_regular_start_without_receipt_keeps_sampling_without_a_second_post(self):
+        config = self._conversion_config()
+        target = config.auto_start.targets[0]
+        host = PlatformHost("gpu-203", 1, 2, (target.machine_name,), ((target.machine_name, 1, 2),))
+        for lost in (True, False):
+            with self.subTest(transport_lost=lost), tempfile.TemporaryDirectory() as directory, \
+                    redirect_stdout(io.StringIO()) as output, \
+                    patch("autodl_watcher.main.load_config", return_value=config), \
+                    patch("autodl_watcher.monitor.PlatformBrowserCollector") as platform, \
+                    patch("autodl_watcher.monitor.TelemetryApiCollector") as telemetry:
+                api = platform.return_value
+                api.collect.return_value = [host]
+                api.collect_occupancy.side_effect = lambda name, **kw: self._one_free_gpu(name)
+                api.get_instance_state.return_value = {"status": "shutdown", "start_mode": "gpu",
+                                                       "host_account_gpu_clear": True}
+                if lost:
+                    api.post_api_json.side_effect = PlatformTransientError("读取开机响应超时")
+                else:
+                    api.post_api_json.return_value = {"msg": "未返回业务码"}
+                # 第二张卡恢复上报也会触发新事件，不能因此重发上一个未确认的开机请求。
+                def samples():
+                    return [GpuSample("gpu-203", i, "V100", 0, 0, 32000, datetime.now())
+                            for i in range(2 if api.post_api_json.called else 1)]
+                telemetry.return_value.collect.side_effect = samples
+                main(["--config", str(Path(__file__).parent / "fixtures/monitor.yaml"), "--host", "203",
+                      "--entry", "1", "--live", "--max-cycles", "5", "--runtime-dir", directory, "--no-login"])
+                api.post_api_json.assert_called_once_with("/api/v2/instance/power_on",
+                    {"instance_uuid": target.instance_uuid, "start_mode": "gpu"})
+                self.assertGreaterEqual(telemetry.return_value.collect.call_count, 5)
+                self.assertIn("开机结果待确认", output.getvalue().split(" | 动作：")[-1])
+
     def test_quota_blocked_status_keeps_read_only_monitoring_without_repeat_power_requests(self):
         config = self._conversion_config()
         first = next(item for item in config.auto_start.targets if item.machine_name == "autodl-203-1")
