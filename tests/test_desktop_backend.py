@@ -345,9 +345,11 @@ class DesktopBackendTest(unittest.TestCase):
         self.backend.config = replace(self.backend.config,
             telemetry=replace(self.backend.config.telemetry, endpoint="https://gpu.example.invalid/api/latest"))
         with self.assertRaises(ValueError):
-            self.backend._monitor_command({"entry": "", "user": "user"})
+            self.backend.dispatch("monitor.start", {"entry": "", "user": "user"})
         self.backend.preferences.update(entry="autodl-203-1", user="user", live=True)
-        command = self.backend._monitor_command({})
+        with patch.object(self.backend, "_launch") as launch:
+            self.backend.dispatch("monitor.start")
+        command = launch.call_args.args[1]
         self.assertIn("--monitor-only", command)  # 未核验入口维持既有只读门控。
         self.assertNotIn("--live", command)
         self.assertEqual(command[0], sys.executable)
@@ -356,6 +358,56 @@ class DesktopBackendTest(unittest.TestCase):
             self.backend.dispatch("monitor.stop")
         self.assertTrue(self.backend.stop_file.exists())
         training_stop.assert_not_called()
+
+    def test_rejected_start_preserves_stop_request_until_worker_exits(self):
+        self.backend.preferences.update(entry="autodl-203-1", user="user")
+        self.backend.process, self.backend.job = Mock(), "monitor"
+        self.backend.dispatch("monitor.stop")
+        with self.assertRaisesRegex(ValueError, "已有平台任务"):
+            self.backend.dispatch("monitor.start")
+        self.assertTrue(self.backend.stop_file.exists())
+
+        # 前一个 worker 结束后，下一次真正受理的启动才可以清理停止信号。
+        self.backend.process = None
+        self.backend._popen = Mock(return_value=Mock())
+        with patch("autodl_watcher.desktop_backend.threading.Thread"):
+            self.backend.dispatch("monitor.start")
+        self.assertFalse(self.backend.stop_file.exists())
+        self.backend._popen.assert_called_once()
+
+    def test_running_monitor_uses_its_actual_entry_and_period_after_settings_change(self):
+        self.backend._popen = Mock(return_value=Mock())
+        with patch("autodl_watcher.desktop_backend.threading.Thread"):
+            self.backend.dispatch("monitor.start", {"entry": "autodl-203-1", "user": "user", "poll": 120})
+        self.backend.save_preferences({"poll": "600", "entry": "autodl-203-2"})
+        snapshot = self.backend.snapshot("platform")
+        self.assertEqual(snapshot["worker"]["monitor"], {"entry": "autodl-203-1", "poll": 120})
+        self.assertEqual(float(snapshot["preferences"]["poll"]), 600)
+
+    def test_invalid_session_or_new_login_clears_previous_account_resources(self):
+        def seed():
+            self.backend.accept_line(HOSTS_PREFIX + json.dumps([["autodl-203-1", "1/2", "可开机", True]]))
+            self.backend.accept_line(SESSION_PREFIX + json.dumps({
+                "status": "valid", "message": "已核验", "account": {"user_uuid": "one"},
+                "release_candidates": [{"instance_uuid": "fixture"}]}))
+            self.backend.accept_line(GPU_PREFIX + json.dumps({"samples": [{"host": "gpu-203", "gpu_index": 0}]}))
+
+        seed()
+        self.backend.accept_line(SESSION_PREFIX + json.dumps({"status": "unknown", "message": "暂时超时"}))
+        self.assertEqual(self.backend.snapshot("platform")["platform"]["gpu_count"], 1)
+        self.backend.accept_line(SESSION_PREFIX + json.dumps({"status": "invalid", "message": "会话失效"}))
+        self.backend.accept_line(GPU_PREFIX + json.dumps({"samples": [{"host": "gpu-203", "gpu_index": 0}]}))
+        self.assertEqual(self.backend.snapshot("platform")["platform"]["entries"], [])
+        self.assertEqual(self.backend.gpu_snapshot["samples"], [])
+        self.assertIsNone(self.backend.power_account)
+        self.assertEqual(self.backend.release_candidates, [])
+        seed()
+        self.backend._popen = Mock(return_value=Mock())
+        with patch("autodl_watcher.desktop_backend.threading.Thread"):
+            self.backend.dispatch("login.start")
+        self.assertEqual(self.backend.hosts, [])
+        self.assertEqual(self.backend.gpu_snapshot["samples"], [])
+        self.assertIsNone(self.backend.power_account)
 
     def test_login_finish_writes_newline_and_shutdown_keeps_unfinished_login_visible(self):
         process = Mock(stdin=io.StringIO())

@@ -230,11 +230,14 @@ function platformOverview(snapshot) {
   const entries = platform.entries;
   const hasHostList = session.status === "valid" || entries.length > 0;
   const hasGpuSample = Boolean(platform.telemetry.collected_at || platform.gpu_count);
-  const selected = state.monitorEntry || preferences?.entry;
-  const options = entries.map(entry => `<option value="${escapeHtml(entry)}" ${entry === selected ? "selected" : ""}>${escapeHtml(entry)}</option>`).join("");
+  const running = worker.monitor;
+  const selected = running?.entry || state.monitorEntry || preferences?.entry;
+  // 监控中即使本轮没有返回目标入口，也不能自动选中列表中的另一台服务器。
+  const choices = running && !entries.includes(selected) ? [selected, ...entries] : entries;
+  const options = choices.map(entry => `<option value="${escapeHtml(entry)}" ${entry === selected ? "selected" : ""}>${escapeHtml(entry)}</option>`).join("");
   const tone = session.status === "valid" ? "success" : session.status === "invalid" ? "error" : "warning";
   return `<div class="platform-commands">
-    <div class="command-group"><select id="monitor-entry" aria-label="监控入口">${options || '<option value="">选择入口</option>'}</select>
+    <div class="command-group"><select id="monitor-entry" aria-label="监控入口" ${running ? "disabled" : ""}>${options || '<option value="">选择入口</option>'}</select>
       ${button("monitor-start", "开始 GPU 监控", `class="primary" ${busy || !entries.length ? "disabled" : ""}`)}
       ${button("monitor-stop", "停止监控", busy && worker.job === "monitor" ? "" : "disabled")}</div>
     <div class="command-group">${button("platform-refresh", refreshLabel, busy ? "disabled" : "")}
@@ -280,13 +283,13 @@ function renderPlatform(snapshot) {
   const focus = document.activeElement?.id;
   // 顶部操作、资源表、日志独立更新，追加日志不会打断筛选或替换表格。
   const overviewKey = JSON.stringify([platform.entries, platform.gpu_count, Boolean(platform.telemetry.collected_at), platform.available, worker.job, worker.running,
-    worker.login_finishing, session, preferences?.entry, state.monitorEntry]);
+    worker.login_finishing, worker.monitor?.entry, session, preferences?.entry, state.monitorEntry]);
   if (overview.renderKey !== overviewKey) {
     overview.innerHTML = platformOverview(snapshot);
     overview.renderKey = overviewKey;
   }
   const resources = $("#platform-resources");
-  const poll = worker.running && worker.job === "monitor" && preferences?.poll;
+  const poll = worker.monitor?.poll;
   const resourceKey = JSON.stringify([platform, state.hostFilter, state.gpuFilter, poll, !platform.entries.length && session.status]);
   if (resources.renderKey !== resourceKey) {
     const table = $(".resource-table", resources);

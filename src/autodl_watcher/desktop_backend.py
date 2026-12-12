@@ -115,6 +115,7 @@ class DesktopBackend:
         self.gpu_snapshot = dict(samples=[], error="尚未采样")
         self.process = None
         self.job = ""
+        self.running_monitor = None
         self.login_finishing = False
         self.status = "等待配置或开始监控"
         self.closing = False
@@ -163,14 +164,20 @@ class DesktopBackend:
     def _worker_command(task, *args):
         return worker_command(task, *args)
 
-    def _launch(self, task, command):
+    def _launch(self, task, command, *, monitor=None):
         if self.process is not None:
             raise ValueError("已有平台任务运行，请先停止或完成登录")
+        if task == "monitor":
+            # 只有上一任务已经退出，才可清理它留下的停止信号。
+            self.stop_file.unlink(missing_ok=True)
         process = self._popen(command, cwd=self.root, env=child_environment(self.root), stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         self.process, self.job = process, task
+        self.running_monitor = monitor
         self.login_finishing = False
+        if task == "login":
+            self._clear_account_resources()
         if task in {"login", "discover"}:
             self.power_account = None
             self.release_candidates = []
@@ -195,11 +202,17 @@ class DesktopBackend:
             with self._lock:
                 if self.process is process:
                     self.process, self.job = None, ""
+                    self.running_monitor = None
                     self.login_finishing = False
                     if self.session["status"] == "checking":
                         self.session.update(status="unknown", message="后台结束，接口核验未完成")
                     self.status = "任务已结束" if result == 0 else "任务失败，请查看实时输出"
             self.platform_changed()
+
+    def _clear_account_resources(self):
+        # 换账号或会话明确失效时，旧入口和显卡读数不能随新会话一起展示。
+        self.hosts = []
+        self.gpu_snapshot = dict(samples=[], error="尚未采样")
 
     def accept_line(self, line):
         with self._lock:
@@ -207,6 +220,8 @@ class DesktopBackend:
                 self.network.add_observation(json.loads(line[len(NETWORK_PREFIX):]))
             elif line.startswith(SESSION_PREFIX):
                 self.session = json.loads(line[len(SESSION_PREFIX):])
+                if self.session["status"] == "invalid":
+                    self._clear_account_resources()
                 if self.job in {"login", "discover"}:
                     self.status = self.session["message"]
                 if self.session.get("account") or self.session.get("status") in {"invalid", "unknown"}:
@@ -221,7 +236,11 @@ class DesktopBackend:
                     hosts.append({"entry": entry, "slots": slots, "eligibility": label or old.get("eligibility", "未核验"),
                                   "can_start": old.get("can_start", False) if label is None else len(capability) == 1 and capability[0] is True})
                 self.hosts = hosts
+                if not hosts:
+                    self._clear_account_resources()
             elif line.startswith(GPU_PREFIX):
+                if self.session["status"] == "invalid":
+                    return  # 并行的采集站请求可能在实例接口确认登录失效后才返回。
                 incoming = json.loads(line[len(GPU_PREFIX):])
                 self.gpu_snapshot = (dict(self.gpu_snapshot, error=incoming["error"], error_kind=incoming.get("error_kind", ""))
                     if incoming.get("error") and not incoming.get("samples") and self.gpu_snapshot.get("samples") else incoming)
@@ -302,7 +321,7 @@ class DesktopBackend:
             state = {"app": {"name": "Auto算力与训练调度", "version": __version__, "python": self.python, "root": str(self.root)},
                 "theme": choice if choice in {"dark", "light"} else "dark", "session": dict(self.session),
                 "worker": {"job": self.job, "running": self.process is not None, "status": self.status,
-                           "login_finishing": self.login_finishing},
+                           "login_finishing": self.login_finishing, "monitor": self.running_monitor},
                 "servers": [], "closing": self.closing}
             for server in self.servers:
                 status = self.training.status(server.id)
@@ -448,9 +467,8 @@ class DesktopBackend:
                         release_candidates=list(self.release_candidates) if plan["convert_no_gpu"] else [])
         return plan
 
-    def _monitor_command(self, params):
-        plan = self._monitor_plan(params)
-        if (plan["live"] or params.get("confirmed_power")) and params.get("confirmed_power") != plan:
+    def _monitor_command(self, plan, confirmed_power):
+        if (plan["live"] or confirmed_power) and confirmed_power != plan:
             raise ValueError("请重新核对本次账号、入口、实例和电源操作")
         command = self._worker_command("monitor", "--config", str(default_config_path(self.root)), "--host", normalize_host(plan["entry"]),
             "--entry", plan["entry"], "--user", plan["user"], "--poll-seconds", str(plan["poll"]), "--ui", "--live" if plan["live"] else "--monitor-only",
@@ -538,11 +556,11 @@ class DesktopBackend:
                     raise ValueError("应用正在退出")
                 task = {"monitor.start": "monitor", "monitor.refresh": "discover", "login.start": "login"}[method]
                 if task == "monitor":
-                    command = self._monitor_command(params)
-                    self.stop_file.unlink(missing_ok=True)
+                    plan = self._monitor_plan(params)
+                    command = self._monitor_command(plan, params.get("confirmed_power"))
+                    self._launch(task, command, monitor={"entry": plan["entry"], "poll": plan["poll"]})
                 else:
-                    command = self._worker_command(task)
-                self._launch(task, command)
+                    self._launch(task, self._worker_command(task))
             return {"started": True}
         if method == "monitor.stop":
             with self._lock:

@@ -442,6 +442,8 @@ async function run() {
           page:1,pages:1,matched:18,telemetry:{collected_at:stamp}}
         state.snapshot.session={status:'valid',message:'登录会话有效，已核验主机接口',checked_at:stamp}
         state.snapshot.preferences ||= {}
+        state.snapshot.preferences.poll='600'
+        state.snapshot.worker={running:true,job:'monitor',monitor:{entry:hosts[1].entry,poll:120}}
         const server = state.snapshot.servers[0], now = Date.now()/1000
         server.name='隔离服务器 · 合成展示'
         server.pinned=true
@@ -467,6 +469,10 @@ async function run() {
         window.showFixturePage = page => { state.page=state.loadedView=page; state.settingsLoaded=state.settingsTab; state.renderingKey=''; render() }
         showFixturePage('platform')
       })()`)
+      assert.deepEqual(await evaluate(`(() => {
+        const entry=document.querySelector('#monitor-entry')
+        return [entry.disabled,entry.value,document.querySelector('.sampling-state').textContent.endsWith('每 120 秒')]
+      })()`), [true,'autodl-demo-2',true])
       await capture('platform-dark.png')
       for (const [width,height] of [[1280,720],[860,660]]) {
         await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false})
