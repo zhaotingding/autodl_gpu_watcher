@@ -50,6 +50,57 @@ class EvaluatorTest(unittest.TestCase):
                     for offset in (0, 10, 20))
         self.assertEqual(total, 1)
 
+    def test_long_confirmation_retains_start_across_restore_without_unbounded_history(self):
+        monitor = replace(self.monitor, confirmation_seconds=120, min_idle_samples=2)
+        evaluator = AvailabilityEvaluator(monitor)
+        for offset in range(0, 120, 10):
+            self.assertEqual(evaluator.evaluate(self.platform, [self.sample(offset)],
+                                                self.base + timedelta(seconds=offset)), [])
+        saved = evaluator.export_state()
+        self.assertLessEqual(len(saved["gpu-202|1"]["idle_samples"]), 8)
+        restored = AvailabilityEvaluator(monitor)
+        restored.import_state(saved)
+        alerts = restored.evaluate(self.platform, [self.sample(120)], self.base + timedelta(seconds=120))
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].confirmed_gpus[0].idle_seconds, 120)
+        self.assertEqual(restored.evaluate(self.platform, [self.sample(130)], self.base + timedelta(seconds=130)), [])
+
+    def test_cached_telemetry_and_duplicate_rows_are_not_new_observations(self):
+        evaluator = AvailabilityEvaluator(replace(self.monitor, min_idle_samples=2))
+        first = self.sample()
+        self.assertEqual(evaluator.evaluate(self.platform, [first, first], self.base), [])
+        self.assertEqual(evaluator.evaluate(self.platform, [first], self.base + timedelta(seconds=5)), [])
+        self.assertEqual(evaluator.evaluate(self.platform, [self.sample(-1)], self.base + timedelta(seconds=6)), [])
+        alerts = evaluator.evaluate(self.platform, [self.sample(10), first], self.base + timedelta(seconds=10))
+        self.assertEqual(alerts[0].confirmed_gpus[0].observed_at, self.base + timedelta(seconds=10))
+
+    def test_one_batch_counts_once_per_gpu_and_uses_the_newest_row(self):
+        evaluator = AvailabilityEvaluator(replace(self.monitor, min_idle_samples=2))
+        self.assertEqual(evaluator.evaluate(self.platform, [self.sample(10), self.sample(0)],
+                                            self.base + timedelta(seconds=10)), [])
+        self.assertEqual(len(evaluator.evaluate(self.platform, [self.sample(25)], self.base + timedelta(seconds=25))), 1)
+
+    def test_restored_history_must_belong_to_the_same_card(self):
+        monitor = replace(self.monitor, min_idle_samples=2)
+        evaluator = AvailabilityEvaluator(monitor)
+        evaluator.evaluate(self.platform, [self.sample()], self.base)
+        saved = evaluator.export_state()
+        saved["gpu-202|1"]["idle_samples"][0]["gpu_index"] = 2
+        restored = AvailabilityEvaluator(monitor)
+        restored.import_state(saved)
+        self.assertEqual(restored.evaluate(self.platform, [self.sample(10)], self.base + timedelta(seconds=10)), [])
+
+    def test_legacy_duplicate_timestamps_cannot_satisfy_minimum_after_restart(self):
+        monitor = replace(self.monitor, min_idle_samples=3)
+        evaluator = AvailabilityEvaluator(monitor)
+        evaluator.evaluate(self.platform, [self.sample()], self.base)
+        saved = evaluator.export_state()
+        saved["gpu-202|1"]["idle_samples"] *= 3
+        restored = AvailabilityEvaluator(monitor)
+        restored.import_state(saved)
+        self.assertEqual(restored.evaluate(self.platform, [self.sample(10)], self.base + timedelta(seconds=10)), [])
+        self.assertEqual(len(restored.evaluate(self.platform, [self.sample(20)], self.base + timedelta(seconds=20))), 1)
+
     def test_platform_becoming_full_rearms_next_available_episode(self):
         evaluator = AvailabilityEvaluator(self.monitor)
         self.assertEqual(len(evaluator.evaluate(self.platform, [self.sample()], self.base)), 1)

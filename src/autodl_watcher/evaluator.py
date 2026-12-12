@@ -24,6 +24,15 @@ class AvailabilityEvaluator:  # 平台空位事件确认器；GPU 指标只用�
             lambda: _GpuRuntime(idle_samples=deque())
         )
 
+    def _append_observation(self, runtime: _GpuRuntime, sample: GpuSample) -> None:
+        samples = runtime.idle_samples
+        if samples and sample.observed_at <= samples[-1].observed_at:
+            return  # 采集站的缓存或乱序回包不能增加确认次数。
+        samples.append(sample)
+        if len(samples) > max(self.monitor.min_idle_samples + 2, 8):
+            # 第一条是本段连续空闲的起点，最后一条用来检查断档。只淘汰中间记录。
+            del samples[1]
+
     def _record(self, sample: GpuSample, available: bool) -> None:  # 连续性只由平台空位与样本新鲜度决定。
         key = (sample.host, sample.gpu_index)  # 以物理主机和 GPU INDEX 联合标识一张卡，不能只用入口名或索引。
         runtime = self._runtime[key]  # 首次遇到该卡时 defaultdict 自动创建空队列和未告警状态。
@@ -33,9 +42,7 @@ class AvailabilityEvaluator:  # 平台空位事件确认器；GPU 指标只用�
                 gap = (sample.observed_at - runtime.idle_samples[-1].observed_at).total_seconds()
                 if gap > self.monitor.max_sample_gap_seconds:
                     runtime.idle_samples.clear()  # 间隔过大 → 重置（说明中间有数据缺失）
-            runtime.idle_samples.append(sample)  # 保存达标样本的时间信息，后续同时检查样本数与持续时间。
-            while len(runtime.idle_samples) > max(self.monitor.min_idle_samples + 2, 8):  # 限制队列长度，避免内存无限增长
-                runtime.idle_samples.popleft()
+            self._append_observation(runtime, sample)
             runtime.consecutive_busy = 0  # 新的达标状态或显式重新武装会清除连续忙碌计数。
         else:
             runtime.idle_samples.clear()  # 不满足条件 → 清空空闲记录
@@ -50,11 +57,13 @@ class AvailabilityEvaluator:  # 平台空位事件确认器；GPU 指标只用�
         age = (now - sample.observed_at).total_seconds()  # 比较采样时间与当前本地时间，拒绝陈旧或明显来自未来的数据。
         if age < -5 or age > self.monitor.stale_after_seconds:
             return None
-        if len(runtime.idle_samples) < self.monitor.min_idle_samples:  # 平台空位仍须达到配置的连续确认次数。
+        if not runtime.idle_samples or len(runtime.idle_samples) < self.monitor.min_idle_samples:
             return None
 
         first = runtime.idle_samples[0]
         last = runtime.idle_samples[-1]
+        if sample.observed_at != last.observed_at:
+            return None  # 本轮返回的是旧数据，不能用上次的较新记录代替。
         available_seconds = int((last.observed_at - first.observed_at).total_seconds())  # 持续时间来自队列两端的采样时间差，不是轮数乘设定间隔。
         if available_seconds < self.monitor.confirmation_seconds:
             return None
@@ -77,13 +86,16 @@ class AvailabilityEvaluator:  # 平台空位事件确认器；GPU 指标只用�
         now: datetime,
     ) -> list[AvailabilityAlert]:  # 评估当前所有 GPU 的状态，生成开机事件列表。
         platform_by_host = {item.host: item for item in platform_hosts}  # 按物理主机核对账号可见的实时空位。
-        latest_by_gpu: dict[tuple[str, int], GpuSample] = {}  # 本轮每张卡保留最后遇到的样本；并不在此按时间重新排序。
-
-        for sample in gpu_samples:  # Step 1: 记录所有采样
+        # 同一轮的同一张卡最多确认一次，按采集站时间选取最新行。
+        latest_by_gpu: dict[tuple[str, int], GpuSample] = {}
+        for sample in gpu_samples:
+            key = (sample.host, sample.gpu_index)
+            if key not in latest_by_gpu or sample.observed_at >= latest_by_gpu[key].observed_at:
+                latest_by_gpu[key] = sample
+        for sample in latest_by_gpu.values():
             platform = platform_by_host.get(sample.host)
             fresh = -5 <= (now - sample.observed_at).total_seconds() <= self.monitor.stale_after_seconds
             self._record(sample, fresh and platform is not None and platform.free_count > 0)
-            latest_by_gpu[(sample.host, sample.gpu_index)] = sample
 
         for key, runtime in self._runtime.items():
             platform = platform_by_host.get(key[0])
@@ -174,22 +186,24 @@ class AvailabilityEvaluator:  # 平台空位事件确认器；GPU 指标只用�
         for key, raw in state.items():
             try:
                 host, gpu_index_text = key.rsplit("|", 1)  # 恢复持久化联合键，并在创建运行状态时把索引转回整数。
+                gpu_index = int(gpu_index_text)
                 runtime = _GpuRuntime(
-                    idle_samples=deque(
-                        GpuSample(
-                            host=item["host"],
-                            gpu_index=int(item["gpu_index"]),
-                            gpu_name=item["gpu_name"],
-                            util_pct=float(item["util_pct"]),
-                            memory_used_mb=int(item["memory_used_mb"]),
-                            memory_total_mb=int(item["memory_total_mb"]),
-                            observed_at=datetime.fromisoformat(item["observed_at"]),
-                        )
-                        for item in raw.get("idle_samples", [])
-                    ),
+                    idle_samples=deque(),
                     consecutive_busy=int(raw.get("consecutive_busy", 0)),
                     alerted=bool(raw.get("alerted", False)),
                 )
-                self._runtime[(host, int(gpu_index_text))] = runtime
+                # 旧版状态可能已包含重复时间戳。恢复时也只接受同一张卡的递增记录。
+                for item in raw.get("idle_samples", []):
+                    if item["host"] != host or int(item["gpu_index"]) != gpu_index:
+                        raise ValueError("GPU 状态与索引不一致")
+                    stamp = datetime.fromisoformat(item["observed_at"])
+                    if stamp.tzinfo is not None:
+                        stamp = stamp.astimezone().replace(tzinfo=None)
+                    self._append_observation(runtime, GpuSample(
+                        host=host, gpu_index=gpu_index, gpu_name=item["gpu_name"],
+                        util_pct=float(item["util_pct"]), memory_used_mb=int(item["memory_used_mb"]),
+                        memory_total_mb=int(item["memory_total_mb"]), observed_at=stamp,
+                    ))
+                self._runtime[(host, gpu_index)] = runtime
             except (KeyError, TypeError, ValueError):
                 continue  # 单条恢复失败不影响其他 GPU
