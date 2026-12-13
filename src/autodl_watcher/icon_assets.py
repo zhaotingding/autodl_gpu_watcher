@@ -37,12 +37,45 @@ def save_shortcut(target, executable, icon, *, arguments=()):
         raise ValueError("启动快捷方式仅支持Windows")
     if not executable.is_file():
         raise ValueError("未找到所选轻量启动器，请重新构建后再导出快捷方式")
-    env = os.environ.copy()
-    env.update(AUTODL_LINK=str(target), AUTODL_EXE=str(executable), AUTODL_ICON=str(icon),
-               AUTODL_ARGS=subprocess.list2cmdline(list(arguments)))  # Windows 参数单独保存，保留解释器路径中的空格。
-    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    command = "$ErrorActionPreference='Stop'; $w=New-Object -ComObject WScript.Shell; $s=$w.CreateShortcut($env:AUTODL_LINK); $s.TargetPath=$env:AUTODL_EXE; $s.Arguments=$env:AUTODL_ARGS; $s.WorkingDirectory=Split-Path -LiteralPath $env:AUTODL_EXE; $s.IconLocation=$env:AUTODL_ICON+',0'; $s.Save()"
-    result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", command], env=env,
-                            capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=15)
-    if result.returncode:
-        raise OSError("快捷方式创建失败，请检查保存目录")
+    import ctypes
+    from ctypes import wintypes
+    from uuid import UUID
+
+    # IShellLinkW 使用 Unicode 路径。WScript.Shell 会把系统代码页之外的字符替换成问号。
+    shell_link = UUID("00021401-0000-0000-c000-000000000046").bytes_le
+    link_id = UUID("000214f9-0000-0000-c000-000000000046").bytes_le
+    file_id = UUID("0000010b-0000-0000-c000-000000000046").bytes_le
+    ole = ctypes.OleDLL("ole32")
+    ole.CoUninitialize.argtypes = []
+    ole.CoUninitialize.restype = None  # 该方法没有 HRESULT，不能把返回寄存器当作错误码。
+    link, file = ctypes.c_void_p(), ctypes.c_void_p()
+
+    # 按 Windows SDK 的 IShellLinkW / IPersistFile 方法顺序绑定，HRESULT 失败交给 ctypes 处理。
+    def method(index, name, *types):
+        return ctypes.WINFUNCTYPE(ctypes.HRESULT, *types)(index, name)
+
+    # 部分 Windows 图标提取器仍按本机代码页打开 ICO。仅在路径会失真时使用同一文件的短名称。
+    icon_path = str(icon)
+    if icon_path.encode("mbcs", errors="replace").decode("mbcs") != icon_path:
+        short = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(icon_path, short, len(short))
+        if 0 < length < len(short) and Path(short.value).samefile(icon):
+            icon_path = short.value
+
+    release = ctypes.WINFUNCTYPE(wintypes.ULONG)(2, "Release")
+    ole.CoInitialize(None)
+    try:
+        ole.CoCreateInstance(shell_link, None, 1, link_id, ctypes.byref(link))
+        method(20, "SetPath", wintypes.LPCWSTR)(link, str(executable))
+        method(9, "SetWorkingDirectory", wintypes.LPCWSTR)(link, str(executable.parent))
+        method(11, "SetArguments", wintypes.LPCWSTR)(link, subprocess.list2cmdline(list(arguments)))
+        method(17, "SetIconLocation", wintypes.LPCWSTR, ctypes.c_int)(link, icon_path, 0)
+        method(0, "QueryInterface", ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p))(
+            link, file_id, ctypes.byref(file))
+        method(6, "Save", wintypes.LPCWSTR, wintypes.BOOL)(file, str(target), True)
+    finally:
+        if file:
+            release(file)
+        if link:
+            release(link)
+        ole.CoUninitialize()

@@ -22,6 +22,8 @@
 
 ## 针对实际入口的验证
 
+2026-12-13 在本地用超出系统代码页的路径复现 WScript.Shell 将字符替换成问号的问题。应用导出快捷方式使用 Windows 的 IShellLinkW 和 IPersistFile。用 `test_app_icon.py` 通过 Shell.Application 独立读回含中文、空格及补充平面字符的路径、参数和图标，再检查大小图标像素。部分 Windows 图标提取器无法直接打开代码页外的 ICO 路径，存在短名称时以同一文件身份核对。
+
 按改动使用 `test_app_icon.py`、`test_v090.py` 并核对真实窗口/图标；测试需要 EXE 时选择本轮暂存轻量启动器或显式 `AUTODL_TEST_LAUNCHER`，不要用历史完整冻结 EXE 的成功结果替代。
 
 分别记录原件帧、转换副本、Electron 首次加载与热更新、窗口/任务栏、用户快捷方式及磁盘 EXE 的实际结果。EXE 修改后除核查资源像素，还须再次启动并确认归档可读、同一 Conda 环境生效；没有测到的 DPI、入口或缓存刷新结果明确标为未验。API 成功、单元测试或 Skill 文件写入成功都不能替代这些显示和启动结果。

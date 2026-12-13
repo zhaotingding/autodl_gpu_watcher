@@ -97,17 +97,44 @@ class IconImportTest(unittest.TestCase):
 
     @unittest.skipUnless(os.name=='nt','Windows快捷方式')
     def test_shortcut_reads_back_target_and_icon(self):
-        exe=self.folder/'带空格 app.exe';exe.write_bytes(b'test only; never execute')
-        icon=self.folder/'author.ico';authored_icon(icon)
-        conda=self.folder/'Conda install/Scripts/conda.exe';conda.parent.mkdir(parents=True);conda.touch()
-        arguments=['--env','autodl-dev','--conda',str(conda)]
-        link=self.folder/'测试入口.lnk';save_shortcut(link,exe,icon,arguments=arguments)
-        env=os.environ.copy();env['AUTODL_LINK']=str(link)
-        command="$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:AUTODL_LINK); [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); @{target=$s.TargetPath;icon=$s.IconLocation;working=$s.WorkingDirectory;arguments=$s.Arguments}|ConvertTo-Json -Compress"
-        result=subprocess.run(['powershell.exe','-NoProfile','-Command',command],env=env,capture_output=True,encoding='utf-8',creationflags=subprocess.CREATE_NO_WINDOW,check=True)
-        value=json.loads(result.stdout)
-        self.assertEqual(value['arguments'],subprocess.list2cmdline(arguments))
-        self.assertEqual(value['target'],str(exe));self.assertEqual(value['icon'],str(icon)+',0');self.assertEqual(value['working'],str(self.folder))
+        for suffix in ("", "🔧"):
+            with self.subTest(suffix=suffix):
+                self.check_shortcut(suffix)
+
+    def check_shortcut(self, suffix):
+        exe = self.folder / f"带空格 app{suffix}.exe"
+        exe.write_bytes(b"test only; never execute")
+        icon = self.folder / f"author{suffix}.ico"
+        authored_icon(icon)
+        conda = self.folder / f"Conda install{suffix}/Scripts/conda.exe"
+        conda.parent.mkdir(parents=True)
+        conda.touch()
+        arguments = ["--env", "autodl-dev", "--conda", str(conda)]
+        link = self.folder / f"测试入口{suffix}.lnk"
+        save_shortcut(link, exe, icon, arguments=arguments)
+        # 用 Windows 外壳独立读回落盘的 .lnk，覆盖系统代码页之外的路径。
+        env = dict(os.environ, AUTODL_LINK=str(link))
+        command = """
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new()
+$folder=(New-Object -ComObject Shell.Application).NameSpace([IO.Path]::GetDirectoryName($env:AUTODL_LINK))
+$shortcut=$folder.ParseName([IO.Path]::GetFileName($env:AUTODL_LINK)).GetLink
+$icon=''
+$index=$shortcut.GetIconLocation([ref]$icon)
+@{target=$shortcut.Path;icon=$icon+','+$index;working=$shortcut.WorkingDirectory;arguments=$shortcut.Arguments} | ConvertTo-Json -Compress
+"""
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                                env=env, capture_output=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW,
+                                check=True, timeout=30)
+        value = json.loads(result.stdout)
+        self.assertEqual(value["arguments"], subprocess.list2cmdline(arguments))
+        self.assertEqual(value["target"], str(exe))
+        icon_path, index = value["icon"].rsplit(",", 1)
+        self.assertEqual(index, "0")
+        self.assertTrue(Path(icon_path).samefile(icon))
+        if str(icon).encode("mbcs", errors="replace").decode("mbcs") == str(icon):
+            self.assertEqual(icon_path, str(icon))
+        self.assertEqual(value["working"], str(self.folder))
         for small,color in ((True,(239,32,48)),(False,(32,80,237))):
             image,meta=shell_icon(link,small)
             self.assertEqual(image.getpixel((image.width//2,image.height//2))[:3],color,meta)
