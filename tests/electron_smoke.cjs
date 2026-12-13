@@ -299,9 +299,13 @@ async function run() {
       renderTraining(server)
       const updated=!document.querySelector('#training-summary').textContent.includes('上一次监控')
       const pane=document.querySelector('.training-output'), interval=document.querySelector('#training-interval')
-      pane.style.height='300px';pane.scrollTop=90;interval.focus();interval.value='137'
+      pane.style.height='300px';pane.style.overflowX='scroll'
+      pane.scrollTop=90;interval.focus();interval.value='137'
+      // Windows 常驻滚动条占用内容高度，分别核对设定的外高和刷新前后的可视区。
+      const beforeHeight=pane.clientHeight
       server.snapshot.gpus[0].util=93;renderTraining(server)
-      const stable=[pane===document.querySelector('.training-output'),pane.scrollTop,pane.clientHeight,interval===document.activeElement,interval.value]
+      const stable=[pane===document.querySelector('.training-output'),pane.scrollTop,
+        {outer:pane.offsetHeight,before:beforeHeight,after:pane.clientHeight},interval===document.activeElement,interval.value]
       const second=document.querySelector('[data-task-key=two]')
       server.snapshot.cards[0].status='新进度';renderTraining(server)
       const sameCard=second===document.querySelector('[data-task-key=two]')
@@ -309,7 +313,10 @@ async function run() {
       server.snapshot.cards[1].status='已采样';renderTraining(server)
       return [...stable,sameCard && document.activeElement.dataset.task==='two',waiting,updated]
     })()`)
-    assert.ok(trainingView[0] && trainingView[1]===90 && trainingView[2]>=290 && trainingView[3] && trainingView[4]==='137' && trainingView[5], '训练快照刷新丢失阅读状态 '+JSON.stringify(trainingView))
+    const height = trainingView[2]
+    assert.equal(height.outer, 300, '用户设置的面板高度被重置')
+    assert.ok(height.before > 0 && height.after === height.before, '训练面板刷新改变了可视区 '+JSON.stringify(height))
+    assert.ok(trainingView[0] && trainingView[1]===90 && trainingView[3] && trainingView[4]==='137' && trainingView[5], '训练快照刷新丢失阅读状态 '+JSON.stringify(trainingView))
     assert.deepEqual(trainingView.slice(6), [true,true], 'SSH 重启后的缓存标记没有随新样本更新')
     // 只替换日志读取与收费请求。实际点击预览窗口的选择、重读和确认控件。
     const ruleDialog = await evaluate(`(async () => {
