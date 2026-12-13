@@ -16,7 +16,7 @@ $envNames = @('AUTODL_RELOCATION_OLD_DIRECTORY', 'AUTODL_RELOCATION_NEW_DIRECTOR
 $previousEnv = @{}
 foreach ($name in $envNames) { $previousEnv[$name] = [Environment]::GetEnvironmentVariable($name) }
 
-function Assert-Validation([string]$Old, [string]$New, [string]$Command, [string]$Expected, [bool]$Repair = $false, [string]$Mode = '') {
+function Assert-Validation([string]$Old, [string]$New, [string]$Command, [string]$Expected, [bool]$Repair = $false, [string[]]$Mode = @(), [string]$ExitSignal = '') {
     # 使用真实 Windows PowerShell 解析参数和退出码，避免依赖测试调用者的版本。
     $env:AUTODL_RELOCATION_OLD_DIRECTORY = $Old
     $env:AUTODL_RELOCATION_NEW_DIRECTORY = $New
@@ -27,7 +27,14 @@ function Assert-Validation([string]$Old, [string]$New, [string]$Command, [string
     $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $helper, '-FromEnvironment')
     if ($Repair) { $arguments += '-Repair' }
     if ($Mode) { $arguments += $Mode }
-    & powershell.exe @arguments
+    # 只有明确预期拒绝的用例在此函数作用域内自行核对非零退出码。
+    if ($Expected) { $PSNativeCommandUseErrorActionPreference = $false }
+    & powershell.exe @arguments | ForEach-Object {
+        if ($ExitSignal -and $_) {
+            # 等预检实际查到旧进程再通知样本退出，避免 PowerShell 冷启动掩盖竞态。
+            [IO.File]::WriteAllText($ExitSignal, 'exit')
+        }
+    }
     $exitCode = $LASTEXITCODE
     if (-not $Expected) {
         if ($exitCode -ne 0 -or (Test-Path -LiteralPath $errorFile)) {
@@ -133,7 +140,7 @@ try {
     Assert-Validation $old (Join-Path $link '新位置') $uninstallCommand '目录联接或符号链接'
     if (-not (Test-Path -LiteralPath $uninstaller)) { throw '预检修改了既有安装' }
 
-    # 编译几KB的PE身份样本，仅读取其版本信息，不执行该程序。
+    # 只运行本用例编译的 PE 样本，用它模拟更新时尚未退出的旧程序。
     New-Item -ItemType Directory -Path (Join-Path $repair 'resources') | Out-Null
     $fixtureSource = Join-Path $scratch 'RepairFixture.cs'
     $fixtureExe = Join-Path $repair $exeName
@@ -141,14 +148,23 @@ try {
 using System.Reflection;
 [assembly: AssemblyProduct("Auto算力与训练调度（更新验收）")]
 [assembly: AssemblyTitle("Auto算力与训练调度（更新验收）")]
-public static class RepairFixture { public static void Main() { System.Threading.Thread.Sleep(60000); } }
+public static class RepairFixture {
+    public static void Main(string[] args) {
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        while (timer.Elapsed.TotalSeconds < 120) {
+            if (args.Length == 1 && System.IO.File.Exists(args[0])) return;
+            System.Threading.Thread.Sleep(50);
+        }
+    }
+}
 '@, [Text.UTF8Encoding]::new($true))
     $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     & $compiler '/nologo' '/target:winexe' ('/out:' + $fixtureExe) $fixtureSource
     if ($LASTEXITCODE -ne 0) { throw '修复目录PE样本编译失败' }
     Write-RepairArchive
     Assert-Validation $repair $repair '' '' $true
-    $testProcess = Start-Process -FilePath $fixtureExe -WindowStyle Hidden -PassThru
+    $exitSignal = Join-Path $scratch 'exit.signal'
+    $testProcess = Start-Process -FilePath $fixtureExe -ArgumentList ('"' + $exitSignal + '"') -WindowStyle Hidden -PassThru
     try {
         Assert-Validation '' (Join-Path $scratch '修复') '' '' $false '-CheckRunning'
         Assert-Validation $repair $repair '' '原程序仍在运行' $true
@@ -156,6 +172,14 @@ public static class RepairFixture { public static void Main() { System.Threading
         New-Item -ItemType File -Path $repairUninstaller | Out-Null
         Assert-Validation $repair (Join-Path $scratch '迁移进行中') ('"' + $repairUninstaller + '"') '原程序仍在运行'
         Remove-Item -LiteralPath $repairUninstaller
+        $running = @('-CheckRunning', '-ProductOnly')
+        Assert-Validation '' $repair '' '原程序仍在运行' $false $running
+        Assert-Validation '' $repair '' '原程序仍在运行' $false ($running + @('-WaitSeconds', '1'))
+        if ($testProcess.HasExited) { throw '预检不得终止仍在使用的程序' }
+        Assert-Validation '' $repair '' '' $false ($running + @('-WaitSeconds', '5')) $exitSignal
+        if (-not (Test-Path -LiteralPath $exitSignal) -or -not $testProcess.WaitForExit(3000)) {
+            throw '本次预检未观测到运行中的旧程序或未等到它自然退出'
+        }
     } finally {
         if (-not $testProcess.HasExited) { $testProcess.Kill(); $testProcess.WaitForExit() }
         $testProcess.Dispose()
@@ -197,3 +221,5 @@ public static class RepairFixture { public static void Main() { System.Threading
     if ($installedItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($installed, $false) }
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
+# 仅在全部断言和清理成功后归零，避免最后一个预期拒绝污染调用者。
+$global:LASTEXITCODE = 0

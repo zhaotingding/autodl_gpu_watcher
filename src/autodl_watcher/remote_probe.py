@@ -342,6 +342,13 @@ def internet(target, timeout, proxy_url=""):
         connection = http.client.HTTPConnection(url.hostname, url.port, timeout=timeout)
     else:
         return "failed", "外网探测网址须使用 HTTP 或 HTTPS"
+    # 旧版桌面也可能发来没有经过 IDNA 检查的地址。在建立连接前报告具体原因。
+    try:
+        target_host = url.hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        if proxy:
+            proxy_evidence("unmeasured", "skipped", "目标域名无效，未连接代理")
+        return "failed", "目标站点域名无效（IDNA）"
     stage = phase("代理 DNS 解析" if proxy else "DNS 解析")
     try:
         host, port = (proxy.hostname, proxy.port or 80) if proxy else (connection.host, connection.port)
@@ -350,7 +357,6 @@ def internet(target, timeout, proxy_url=""):
         connection.sock = connect_address(addresses, timeout)
         if proxy:
             proxy_evidence("ok", "tcp", "已建立到代理端口的 TCP 连接")
-        target_host = url.hostname.encode("idna").decode("ascii")
         if ":" in target_host:
             target_host = f"[{target_host}]"
         if proxy and url.scheme == "https":
@@ -385,6 +391,8 @@ def internet(target, timeout, proxy_url=""):
             proxy_evidence("ok", "response", f"HTTP 代理已应答，本次 HEAD 返回 HTTP {status}")
         reason = http.client.responses.get(status, "")
         return ("ok" if 200 <= status < 400 else "failed"), f"{url.scheme.upper()} HEAD 返回 HTTP {status} {reason}".rstrip()
+    except UnicodeError:
+        return "failed", f"{stage}失败：域名编码无效（IDNA）"
     except ssl.SSLCertVerificationError as exc:
         return "failed", f"TLS 证书验证失败：{exc.verify_message}"
     except ssl.SSLEOFError:

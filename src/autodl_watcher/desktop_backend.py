@@ -659,7 +659,7 @@ class DesktopBackend:
                             raise ValueError("计价对应的接口或模型已更改，请重新打开计价设置")
                 save_ai_settings(self.ai.path, values, params.get("key", ""))
                 self.ai.reload()
-            return self._ai_settings(refresh=True)
+                return self._ai_settings(refresh=True)
         if method == "ai.save_key":
             with self._lock:
                 if params["base_url"] != load_ai_settings(self.ai.path)["base_url"]:
@@ -800,17 +800,23 @@ def main():
         send({"event": "backend.error", "data": {"message": excerpt(str(exc))}})
         raise SystemExit(2) from None  # 配置读取失败有具体消息，不让桌面只看到退出码。
 
+    # 慢读取不能占满控制操作的执行线程。设置、启停和计费操作按接收顺序处理。
+    readers = ThreadPoolExecutor(max_workers=5, thread_name_prefix="desktop-rpc-read")
+    commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix="desktop-rpc-command")
+    reads, changes = set(), set()
+
     def reply(request):
         try:
             result = backend.dispatch(request["method"], request.get("params"))
+            if request["method"] == "shutdown" and wait(reads, timeout=RPC_DRAIN_BUDGET).not_done:
+                raise TimeoutError("采集已停止，仍在等待只读请求收尾")
             send({"id": request["id"], "result": result})
+            return True
         except TimeoutError as exc:
             send({"id": request.get("id"), "error": excerpt(str(exc)), "code": "TIMEOUT"})
         except Exception as exc:
             send({"id": request.get("id"), "error": excerpt(str(exc))})
 
-    pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="desktop-rpc")
-    active = set()
     send({"event": "ready", "data": {"version": __version__, "python": project_python()}})
     try:
         for line in sys.stdin:
@@ -822,24 +828,29 @@ def main():
                 send({"id": None, "error": str(exc)})
                 continue
             if request["method"] == "shutdown":
-                # 让先受理的设置写入和账本操作先完成，超时由窗口决定是否继续等。
-                if active and wait(active, timeout=RPC_DRAIN_BUDGET).not_done:
-                    send({"id": request["id"], "code": "TIMEOUT", "error": "仍有已受理的后台请求尚未完成"})
+                # 先完成已受理的变更，再由 close 释放 SSH，最后等读取线程交还结果。
+                if wait(changes, timeout=RPC_DRAIN_BUDGET).not_done:
+                    send({"id": request["id"], "code": "TIMEOUT", "error": "仍有已受理的后台操作尚未完成"})
                     continue
-                reply(request)
-                if backend.closed:
+                if reply(request) and backend.closed:
                     break
+            elif backend.closing:
+                send({"id": request["id"], "error": "应用正在退出，请等待后台收尾"})
+            elif request["method"] in {"snapshot", "network.snapshot", "training.log", "ai.usage"}:
+                reads = {future for future in reads if not future.done()}
+                reads.add(readers.submit(reply, request))
             else:
-                active = {future for future in active if not future.done()}
-                active.add(pool.submit(reply, request))
+                changes = {future for future in changes if not future.done()}
+                changes.add(commands.submit(reply, request))
     finally:
         try:
             if not backend.closed:
-                wait(active, timeout=RPC_DRAIN_BUDGET)
+                wait(changes, timeout=RPC_DRAIN_BUDGET)
                 if backend.job != "login":
                     backend.close()
         finally:
-            pool.shutdown(wait=False)  # 已受理的持久化任务继续收尾。
+            commands.shutdown(wait=True)
+            readers.shutdown(wait=True, cancel_futures=True)
 
 
 if __name__ == "__main__":

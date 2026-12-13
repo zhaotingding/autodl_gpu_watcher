@@ -79,9 +79,10 @@ def start(arguments=None):
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     # Windows 的 Conda 激活脚本会在 TEMP 中使用带随机数的文件名。连点时两次激活可能同名。
     # 每次只激活一次，由通过检查的解释器交接桌面。启动器退出前即可回收本次临时目录。
-    with tempfile.TemporaryDirectory(prefix="autodl-conda-") as activation:
-        env["AUTODL_LAUNCHER_TEMP"] = env.get("TEMP", "")
-        env["TEMP"] = activation
+    with tempfile.TemporaryDirectory(prefix="autodl-conda-", ignore_cleanup_errors=True) as activation:
+        for key in ("TEMP", "TMP"):
+            env["AUTODL_LAUNCHER_" + key] = env.get(key, "")
+            env[key] = activation
         result = subprocess.run([*command, "--launch-checked", *forwarded], cwd=root, env=env,
                                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                                 timeout=60, creationflags=flags, close_fds=True)

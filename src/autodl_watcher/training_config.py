@@ -21,6 +21,8 @@ def validate_internet_url(value):
     try:
         url = urlsplit(value)
         port = url.port  # 读取时会校验端口格式和范围。
+        if url.hostname:
+            url.hostname.encode("idna")  # 拒绝空标签和超长域名标签，保留合法国际化地址。
     except ValueError as exc:
         raise ValueError(message) from exc
     if (url.scheme not in {"http", "https"} or not url.hostname or port == 0 or "\\" in url.netloc

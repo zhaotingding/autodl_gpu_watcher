@@ -45,7 +45,8 @@ public static class AutoDLWizard {
 $exeName = 'autodl-update-test.exe'
 $product = 'Auto算力与训练调度（更新验收）'
 function Installed-Entries {
-    @(Get-ChildItem -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' |
+    # PowerShell 5.1 会把单条登记展开成没有 Count 的对象，保留数组才能准确验证唯一性。
+    return ,@(Get-ChildItem -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' |
         ForEach-Object { Get-ItemProperty -LiteralPath $_.PSPath } |
         Where-Object { $_.DisplayName -eq $product -or $_.DisplayName -like "$product *" })
 }

@@ -19,7 +19,7 @@ class InstalledRuntimeTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.resources = self.root / "program/resources"
         self.executable = self.resources / "backend/autodl-backend.exe"
         self.executable.parent.mkdir(parents=True)

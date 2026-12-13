@@ -53,6 +53,24 @@ class RemoteHealthTest(unittest.TestCase):
                 TrainingServer("s", "S", "alias", internet_proxy=proxy).validate()
             self.assertNotIn("private", str(error.exception))
 
+    def test_invalid_idna_is_rejected_before_dns_and_in_older_probe_requests(self):
+        worker = {"__name__": "test_worker"}
+        exec(remote_probe._HEALTH_WORKER, worker)
+        for host in ("x" * 64 + ".example", "bad..example"):
+            url = "https://" + host + "/"
+            with self.subTest(host=host):
+                with self.assertRaisesRegex(ValueError, "探测网址"):
+                    TrainingServer("s", "S", "alias", internet_url=url).validate()
+                with self.assertRaisesRegex(ValueError, "代理"):
+                    TrainingServer("s", "S", "alias", internet_proxy="http://" + host).validate()
+                with patch.object(socket, "getaddrinfo") as dns, redirect_stdout(io.StringIO()):
+                    status, reason = worker["internet"](url, 5)
+                    self.assertEqual(status, "failed")
+                    self.assertIn("域名", reason)
+                    dns.assert_not_called()
+        TrainingServer("s", "S", "alias", internet_url="https://样例.example/").validate()
+        TrainingServer("s", "S", "alias", internet_url="https://[::1]/").validate()
+
     def test_timeout_after_connect_marks_only_the_target_as_failed(self):
         child = Mock()
         via = "http://127.0.0.1:7890"

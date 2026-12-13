@@ -508,7 +508,7 @@ class DesktopBackendTest(unittest.TestCase):
     def test_log_secrets_do_not_reappear_in_card_metadata_or_error_previews(self):
         from test_training import snapshot
         self.backend.save_server({"id": "s", "name": "测试", "ssh_alias": "example"})
-        line = "RuntimeError: password=private-value"
+        line = 'RuntimeError: {"Authorization": "Basic private-value", "password": "private-value"}\nAuthorization: Token private-value'
         state = self.backend.training.states["s"]
         state["snapshot"] = state["tracker"].update(snapshot(line))
         card = state["snapshot"]["cards"][0]
@@ -608,6 +608,50 @@ class DesktopBackendTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertNotIn("FIXTURE_PRIVATE_MARKER", result.stdout + result.stderr)
         self.assertRegex(json.loads(result.stdout)["data"]["message"], r"config\.local\.yaml.*第 \d+ 行")
+
+    def test_shutdown_releases_blocked_log_reads_after_accepted_changes(self):
+        from autodl_watcher import desktop_backend as bridge
+        import threading
+        entered, released = threading.Event(), threading.Event()
+        events = []
+        backend = self.backend
+        backend.save_server({"id": "s", "name": "测试", "ssh_alias": "fixture"})
+        state = backend.training.states["s"]
+        card = {"key": "boot:1:2", "pid": 1, "alive": True, "log_path": "/train.log", "log_identity": "1:42",
+                "log_sources": [{"path": "/train.log", "identity": "1:42"}]}
+        state["snapshot"] = {"cards": [card]}
+        original_close = state["connection"].close
+
+        def slow_read(_):
+            entered.set()
+            if not released.wait(4):
+                raise TimeoutError("未收到停止信号")
+            events.append("read-finished")
+            raise OSError("测试连接已关闭")
+
+        def close():
+            events.append(("close", backend.preferences["user"]))
+            original_close()
+            released.set()
+
+        def requests():
+            yield json.dumps({"id": 1, "method": "training.log", "params": {"server_id": "s", "task_key": card["key"]}})
+            self.assertTrue(entered.wait(2))
+            yield json.dumps({"id": 2, "method": "preferences.save", "params": {"user": "before-close"}})
+            yield json.dumps({"id": 3, "method": "shutdown"})
+
+        output = io.StringIO()
+        with patch.object(state["connection"], "read_log", side_effect=slow_read), \
+                patch.object(state["connection"], "close", side_effect=close), \
+                patch.object(bridge, "DesktopBackend", return_value=backend), patch.object(bridge, "check_environment"), \
+                patch.object(bridge, "RPC_DRAIN_BUDGET", .6), patch.object(sys, "argv", ["bridge"]), \
+                patch.object(sys, "stdin", requests()), patch.object(sys, "stdout", output):
+            bridge.main()
+        replies = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(replies[-1], {"id": 3, "result": {"closed": True}})
+        self.assertEqual(events, [("close", "before-close"), "read-finished"])
+        self.assertFalse(backend._full_log_reads)
+        self.assertFalse(any(t.name.startswith("desktop-rpc") for t in threading.enumerate()))
 
     def test_jsonl_bridge_recovers_from_malformed_input_and_settles_prior_write(self):
         requests = ['{bad', json.dumps({"id": 1, "method": "preferences.save", "params": {"user": "saved-at-close"}}),

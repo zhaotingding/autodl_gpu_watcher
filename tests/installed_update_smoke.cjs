@@ -29,6 +29,9 @@ async function run() {
   const fixture = await support.prepareUpgradeProfile(profile)
   const hashes = () => Promise.all(fixture.files.map(name => support.hash(path.join(profile, name))))
   const before = await hashes()
+  // 使用独立测试产品的真实选择文件，避免重开时丢失只对旧进程设置的 LOCALAPPDATA。
+  const selection = path.join(process.env.LOCALAPPDATA, 'autodl-watcher-update-test', 'profile-path.yaml')
+  assert.ok(!fs.existsSync(selection), '已有独立测试资料选择，请先核对其归属')
   const requests = []
   let fault = 'offline'
   const server = http.createServer(async (request, response) => {
@@ -69,7 +72,8 @@ async function run() {
   let application
   let credentialWritten = false
   try {
-    application = await support.openInstalled(executable, profile, ['--updated'])
+    application = await support.openInstalled(executable, profile, ['--updated'], { updateHandoff: true })
+    assert.equal(JSON.parse(await fsp.readFile(selection, 'utf8')), profile)
     const initial = await application.evaluate("window.watcher.invoke('snapshot')")
     assert.equal(initial.preferences.live, true)
     assert.equal(initial.worker.running, false)
@@ -113,7 +117,7 @@ async function run() {
         ].join('\n')], { encoding: 'utf8', windowsHide: true, env: { ...process.env, AUTODL_VERIFY_EXE: executable } })
       const result = JSON.parse(raw)
       result.version = /^(\d+\.\d+\.\d+)(?:\.0)?$/.exec(result.version)?.[1] || ''
-      return result.version === version && result.running.length ? result : null
+      return result.version === version && result.running.length && result.profiles.length ? result : null
     }, '新版本未从原程序位置重新打开', 180000)
     assert.ok(info.profiles.some(value => path.normalize(value) === path.normalize(path.join(profile, '.ui', 'electron'))),
       '自动重开未沿用实际资料根，不能用后续显式参数重开代替此验收')
@@ -123,7 +127,8 @@ async function run() {
     execFileSync(path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
       ['-NoProfile', '-NonInteractive', '-Command', '$p=Get-Process -Id $env:AUTODL_VERIFY_PID; [void]$p.CloseMainWindow(); $p.WaitForExit(30000)'],
       { encoding: 'utf8', windowsHide: true, env: { ...process.env, AUTODL_VERIFY_PID: String(info.running[0]) } })
-    application = await support.openInstalled(executable, profile, ['--updated'])
+    // 再次启动也不显式指定资料根，读回真正由选择文件恢复的配置和账本。
+    application = await support.openInstalled(executable, profile, ['--updated'], { updateHandoff: true, restore: true })
     const afterState = await application.evaluate("window.watcher.invoke('snapshot')")
     assert.equal(afterState.app.version, version)
     assert.equal(path.normalize(afterState.app.root), path.normalize(profile))
@@ -156,6 +161,9 @@ async function run() {
       application?.socket.close()
       server.closeAllConnections()
       await new Promise(resolve => server.close(resolve))
+      if (fs.existsSync(selection) && JSON.parse(await fsp.readFile(selection, 'utf8')) === profile) {
+        await fsp.unlink(selection)
+      }
       if (credentialWritten) {
         // 测试窗口异常退出时也只移除本次创建的随机测试地址的凭据。
         execFileSync(path.join(process.env.SystemRoot, 'System32/cmdkey.exe'),

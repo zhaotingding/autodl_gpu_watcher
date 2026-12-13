@@ -85,12 +85,17 @@ async function prepareUpgradeProfile(profile) {
     '.ui/ai.yaml', '.ui/ai_usage.sqlite3', ...markers] }
 }
 
-async function openInstalled(executable, profile, extra = []) {
+async function openInstalled(executable, profile, extra = [], { updateHandoff = false, restore = false } = {}) {
   assert.ok(['autodl-desktop.exe', 'autodl-update-test.exe'].includes(path.basename(executable)), '安装版程序名不符')
   profile = checkedTestPath(profile)
-  const local = path.join(profile, 'test-local-app-data')
-  await fs.mkdir(local, { recursive: true })
-  const env = { ...process.env, LOCALAPPDATA: local }
+  const env = { ...process.env }
+  if (updateHandoff) {
+    // ExecShellAsUser 从当前用户的桌面环境重开，只允许独立更新测试产品复用该环境。
+    assert.equal(path.basename(executable), 'autodl-update-test.exe')
+  } else {
+    env.LOCALAPPDATA = path.join(profile, 'test-local-app-data')
+    await fs.mkdir(env.LOCALAPPDATA, { recursive: true })
+  }
   env.NO_PROXY = '127.0.0.1,localhost'
   for (const key of Object.keys(env)) {
     if (/^(CONDA_|PYTHON|AUTODL_|ELECTRON_RUN_AS_NODE|VIRTUAL_ENV)/i.test(key)) delete env[key]
@@ -101,7 +106,8 @@ async function openInstalled(executable, profile, extra = []) {
   env.Path = [path.join(systemRoot, 'System32'), systemRoot].join(path.delimiter)
   const portFile = path.join(profile, '.ui', 'electron', 'DevToolsActivePort')
   await fs.rm(portFile, { force: true })
-  const child = spawn(executable, ['--autodl-data-root', profile, '--remote-debugging-address=127.0.0.1',
+  const selection = updateHandoff && restore ? [] : ['--autodl-data-root', profile]
+  const child = spawn(executable, [...selection, '--remote-debugging-address=127.0.0.1',
     '--remote-debugging-port=0', ...extra], { env, cwd: path.dirname(executable), stdio: 'ignore', windowsHide: false })
   let exited = false
   let socket

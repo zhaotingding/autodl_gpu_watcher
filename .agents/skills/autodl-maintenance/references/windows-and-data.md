@@ -12,6 +12,7 @@
 - 协议/运行状态JSON和SQL账本不转YAML，pyproject.toml、编辑器及Git文件保留工具要求的格式。不要为了“统一格式”改变存储语义。
 - source_root是代码根，application_root是资料根。AUTODL_APP_ROOT只改资料位置，源码worker的PYTHONPATH来自已验证代码根；wheel使用用户资料目录，不写site-packages。
 - config.local.yaml存在时整份采用，不与config.yaml逐字段合并；仓库config.yaml和包内defaults.yaml是无个人端点/实例的安全示例。只初始化缺失文件，不能用旧EXE把安全示例误当作维护者原配置。
+- `config.yaml` 与 `config.local.yaml` 的开关需为 YAML 布尔值，文本、数字或空值会提示具体字段。回归见 `test_v101_monitor_config.py`。
 - 默认仅监控，旧偏好缺电源字段也按关闭；用户名、间隔和电源选项正常模式重开恢复，debug模式强制关闭。仅监控传--monitor-only，不用--dry-run冒充关闭电源规划。监控中保存对下次开始生效，打开程序只读核验会话，监控需手动开始。
 
 证据：v0.9.0.2电源偏好与仅监控模拟/隔离Tk，`v0902/full-tests.txt`、`ui-report.json`和restart-settings.png；2026-10-13YAML实际关闭后迁移及重开，外部归档`2026-10-13-yaml-settings/`保留verification.yaml、migration.yaml及图证；2026-10-14/15安装和GUI验收见仓库[重构验收记录](../../../../docs/重构验收记录.md)。当前业务回归入口为 `test_yaml_settings.py`、`test_desktop_backend.py`、`test_portable_startup.py`。

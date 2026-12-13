@@ -61,7 +61,8 @@ def shell_icon(path, small=False):
 
 class IconImportTest(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory();self.folder=Path(self.temp.name)
+        self.temp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.temp.name).resolve()  # Windows Shell 会把临时目录的 8.3 别名展开。
     def tearDown(self): self.temp.cleanup()
 
     def test_ico_keeps_original_bytes_and_authored_small_frames(self):

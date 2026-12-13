@@ -13,7 +13,7 @@
 
 ## Windows 安装版
 
-项目版本为 `v1.3.0`。正式版本发布后，从[本项目 Releases](https://github.com/zhaotingding/autodl_gpu_watcher/releases) 下载对应版本的 Windows x64 安装包。
+项目版本为 `v1.3.1`。正式版本发布后，从[本项目 Releases](https://github.com/zhaotingding/autodl_gpu_watcher/releases) 下载对应版本的 Windows x64 安装包。
 
 1. 在 Windows 10 或 11 上打开 `autodl-setup-<版本>-x64.exe`。
 2. 选择当前用户可写的专用程序目录。可以浏览到 D 盘。

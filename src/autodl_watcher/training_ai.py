@@ -125,8 +125,15 @@ def save_settings(path, values, key=""):
 
 def excerpt(text):
     text = ANSI_ESCAPE.sub("", text)  # 仅去色和脱敏；完整训练日志不能在这里被静默截断。
-    text = re.sub(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?)(?:bearer\s+)?[^\s,\"'}]+", r"\1[已隐藏]", text)
-    text = re.sub(r"(?i)((?:api[_-]?key|access[_-]?token|password|secret)[\"']?\s*[:=]\s*[\"']?)[^\s,\"'}]+", r"\1[已隐藏]", text)
+    # 错误行可能嵌在 JSON 字符串里。识别转义引号，并保留凭据末尾的引号及其转义符。
+    space = r"(?:[ \t]|\\+t)"
+    assignment = rf"(?:\\*[\"'])?{space}*[:=]{space}*(?:\\*[\"'])?"
+    # 双重编码的换行也分隔字段，避免吞掉下一行的认证键或训练指标。
+    value = r"[^\s,\"'}]+?(?=\\+[nrt]|\\*[\"']|[\s,}]|$)"
+    text = re.sub(r"(?i)(authorization" + assignment + rf")(?:(?:bearer|basic|token){space}+)?" + value,
+                  r"\1[已隐藏]", text)
+    text = re.sub(r"(?i)((?:api[_-]?key|access[_-]?token|password|secret)" + assignment + ")" + value,
+                  r"\1[已隐藏]", text)
     return re.sub(r"\bsk-[A-Za-z0-9_-]{8,}", "[已隐藏]", text)
 
 

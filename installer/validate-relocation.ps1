@@ -7,7 +7,8 @@
     [switch]$Repair,
     [switch]$CheckTarget,
     [switch]$CheckRunning,
-    [switch]$ProductOnly
+    [switch]$ProductOnly,
+    [ValidateRange(0, 15)][int]$WaitSeconds = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -91,7 +92,7 @@ function Assert-ProfileSeparation([object[]]$Locations, [string]$ProfileName) {
     }
 }
 
-function Assert-NoRunningProgram($Location, [bool]$OnlyProduct) {
+function Test-RunningProgram($Location, [bool]$OnlyProduct) {
     # CIM 返回 32/64 位进程的镜像路径。只比较实际物理目录及其子目录，不按名称终止进程。
     $comparison = [StringComparison]::OrdinalIgnoreCase
     $directories = @{}
@@ -111,8 +112,24 @@ function Assert-NoRunningProgram($Location, [bool]$OnlyProduct) {
         }
         $key = $directories[$directory]
         if ($key.Equals($Location.Key, $comparison) -or $key.StartsWith($Location.Key + '\', $comparison)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Assert-NoRunningProgram($Location, [bool]$OnlyProduct, [int]$Wait = 0) {
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    $announced = $false
+    while (Test-RunningProgram $Location $OnlyProduct) {
+        if ($elapsed.Elapsed.TotalSeconds -ge $Wait) {
             throw '原程序仍在运行，请先正常退出 Auto算力与训练调度 后再继续。'
         }
+        if (-not $announced) {
+            Write-Output '正在等待旧程序正常退出'
+            $announced = $true
+        }
+        Start-Sleep -Milliseconds 300
     }
 }
 
@@ -190,7 +207,7 @@ public static class AutodlRelocationLocation {
         exit 0
     }
     if ($CheckRunning) {
-        Assert-NoRunningProgram $new ([bool]$ProductOnly)
+        Assert-NoRunningProgram $new ([bool]$ProductOnly) $WaitSeconds
         exit 0
     }
     $old = Get-CheckedLocation $OldDirectory '原程序目录'

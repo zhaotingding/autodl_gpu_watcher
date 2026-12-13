@@ -5,7 +5,7 @@
 ## 电源请求与额度
 
 - 私有云开机为POST `/api/v2/instance/power_on`，载荷为 `{"instance_uuid":"完整ID","start_mode":"gpu"}`；无卡模式为`non_gpu`。关机为POST `/api/v2/instance/power_off`，载荷 `{"instance_uuid":"完整ID","release":"now"}`。网页Authorization仅存内存，不写日志/技能。
-- 锁定完整UUID与入口后才请求；`code=Success`仅表示受理，还要确认同一UUID的`running/gpu`和实际占用。响应丢失时只读查询，不盲目重发或换目标。
+- 锁定完整UUID与入口后才请求；`code=Success`仅表示受理，还要确认同一UUID的`running/gpu`和实际占用。普通开机与无卡转换遇到传输中断或缺失业务码时，在当前监控进程内锁定原 UUID，按原模式只读核验。重启前须先查实例状态。回归见 `test_autostart.py`、`test_monitor_loop.py`。
 - 无卡实例也可能占数量额度；遇`GpuStockReqNum`后本进程停止电源重试，没有已验证的额度预检接口可代替平台响应。
 - 跨入口额度释放顺序：目标容量达标 → 完整个人实例列表 → 关闭本人其它无卡实例并确认全部shutdown → 转换/启动原固定目标前重新核验容量及身份。排除管理员、身份不明、列表不完整和有卡实例。不要在提取公共函数时省掉动作前的新查询。
 
@@ -68,9 +68,13 @@
 
 已确认旧GUI以now-observed_at直接套90秒新鲜度，并在每次重绘把数字换成已过期；worker实际120秒调度是正确的，显示会在两轮之间误报。修复通过成功GPU消息携带collected_at、poll_seconds、next_sample_at：collected_at在API返回后立即记录，不能推迟到占用/开机核验结束或消息发出时；周期取worker实际配置，不能读GUI中尚未生效的输入。
 
+容量确认由 `evaluator.py` 按物理主机与显卡编号去重，每轮取该卡最新时间，重复或倒序的观测不增加次数。长确认窗口保留连续段起点和最近观测，失去空位、样本过期或超出未来容差、观测间隔超限时重新计时。旧状态恢复与重复样本回归见 `test_evaluator.py`。
+
 纯视图逻辑gpu_resources区分采集时已滞后的源数据、正常等待下轮、超过下轮计划及少量采集宽限的等待更新。显示宽限不参与evaluator/autostart/monitor_state的严格新鲜度门控，不为每次重绘发网络请求。失败消息不伪造成功时间；GUI保留旧samples及原采集/计划元数据，只附错误状态。数字不会因等待或失败被整格抹掉，未来超过5秒另标时间异常。
 
-Treeview使用服务器父行和稳定entry+gpu_index子行，指标各列独立；等宽十格短条与百分比对齐，容量单位在列头GiB，去型号列。子行选择须映射父entry用于命令和偏好；增量更新保留展开、选中GPU和滚动，GPU消失回父项，全局设置只枚举根服务器。资源区与黑框可拖动分配空间。验证入口为test_gpu_resources.py和test_gui_window.py，同时保留旧样本不能开机的业务回归。
+当前 Electron 平台页使用 `test_desktop_backend.py`、`electron_smoke.cjs` 与 `installed_platform_smoke.cjs` 验证筛选、同编号显卡和采样显示。
+
+以下是 2026-10-31 的历史验证。旧版 Treeview 使用服务器父行和稳定entry+gpu_index子行，指标各列独立；等宽十格短条与百分比对齐，容量单位在列头GiB，去型号列。子行选择须映射父entry用于命令和偏好；增量更新保留展开、选中GPU和滚动，GPU消失回父项，全局设置只枚举根服务器。资源区与黑框可拖动分配空间。验证入口为test_gpu_resources.py和test_gui_window.py，同时保留旧样本不能开机的业务回归。
 
 验证状态：566项完整离线回归通过，无Tk析构告警；包含120秒正常等待、API返回与发消息时刻分离、真实源滞后、失败保值、GPU子行入口映射/删除回退、折叠/滚动保留和实际tag字体列宽检查。隔离Tk实显6入口18张GPU，成功采样后100秒仍正常，失败读数保留并标明状态；本轮未新增真实网络请求，用户旧窗口重开效果仍待其确认。
 

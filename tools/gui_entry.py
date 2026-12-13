@@ -13,15 +13,19 @@ def launch_checked(root, arguments):
     from autodl_watcher.launcher import check_environment, child_environment
 
     # 直接沿用已激活并通过预检的解释器及环境变量，避免再次调用 Conda。
+    if "--legacy-tk" in arguments:
+        raise RuntimeError("旧 Tk 界面已退役。移除 --legacy-tk 即可启动 Electron。")
     checked = check_environment()
     env = child_environment(root)
     env["AUTODL_PREFLIGHT_PYTHON"] = checked["python"]
-    original_temp = env.pop("AUTODL_LAUNCHER_TEMP", None)
-    if original_temp is not None:
-        if original_temp:
-            env["TEMP"] = original_temp
+    for key in ("TEMP", "TMP"):
+        original = env.pop("AUTODL_LAUNCHER_" + key, None)
+        if original is None:
+            continue  # 兼容尚未传入 TMP 标记的旧启动器。
+        if original:
+            env[key] = original
         else:
-            env.pop("TEMP", None)
+            env.pop(key, None)
     process = subprocess.Popen(
         [sys.executable, "-s", str(CHECKOUT / "tools/gui_entry.py"), *arguments],
         cwd=CHECKOUT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

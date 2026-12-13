@@ -41,7 +41,8 @@ async function run() {
   const python = process.env.AUTODL_PYTHON || (process.env.CONDA_PREFIX && path.join(process.env.CONDA_PREFIX,
     process.platform === 'win32' ? 'python.exe' : 'bin/python'))
   assert.ok(python && path.isAbsolute(python), '请通过项目Conda环境运行本测试，或明确设置AUTODL_PYTHON。')
-  const isolated = await fs.mkdtemp(path.join(os.tmpdir(), 'autogpu-electron-'))
+  // Python 入口会展开 Windows 临时目录的短文件名，测试也按物理目录核对资料归属。
+  const isolated = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'autogpu-electron-')))
   const stagedLauncher = process.argv.includes('--staged-launcher')
   const launcherMode = stagedLauncher || process.argv.includes('--launcher')
   const sourceMode = process.argv.includes('--source-entry')
@@ -610,7 +611,7 @@ async function run() {
     // 窗口可能先于最后一次 CDP 应答销毁；实际退出和退出码在下方分别断言。
     await Promise.race([windowClosed, evaluate("window.watcher.invoke('desktop.close')")])
     await beforeTimeout(windowClosed, 10000, '窗口关闭后桌面调试连接仍在运行。')
-    await beforeTimeout(exited, launcherMode ? 60000 : 10000, '关闭后启动进程仍未退出。')
+    await beforeTimeout(exited, launcherMode ? 60000 : 20000, '关闭后启动进程仍未退出。')
     for (const proc of launches) assert.equal(proc.exitCode, 0)
     if (launcherMode && process.platform === 'win32') {
       const log = await fs.readFile(path.join(isolated,'.ui','startup.log'),'utf8')

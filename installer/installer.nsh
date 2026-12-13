@@ -13,7 +13,7 @@
   System::Call 'kernel32::SetEnvironmentVariableW(w "AUTODL_RELOCATION_EXECUTABLE_NAME", w "${PRODUCT_FILENAME}.exe") i .r1'
   ${If} $0 != 0
   ${AndIf} $1 != 0
-    nsExec::Exec /TIMEOUT=15000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\validate-relocation.ps1" -FromEnvironment ${MODE}'
+    nsExec::Exec /TIMEOUT=30000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\validate-relocation.ps1" -FromEnvironment ${MODE}'
     Pop $0
   ${Else}
     StrCpy $0 "error"
@@ -53,7 +53,12 @@
       !insertmacro AutodlGuard "-CheckRunning" "$AutodlRegisteredInstallDir"
     ${EndIf}
   !endif
-  !insertmacro AutodlGuard "-CheckRunning -ProductOnly" "$INSTDIR"
+  ; 自动更新先拉起安装器，再退出旧窗口。仅此路径等待旧进程自然结束。
+  ${If} ${isUpdated}
+    !insertmacro AutodlGuard "-CheckRunning -ProductOnly -WaitSeconds 15" "$INSTDIR"
+  ${Else}
+    !insertmacro AutodlGuard "-CheckRunning -ProductOnly" "$INSTDIR"
+  ${EndIf}
 !macroend
 
 !ifndef BUILD_UNINSTALLER

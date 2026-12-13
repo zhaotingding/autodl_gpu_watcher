@@ -7,7 +7,7 @@ description: 维护本项目网络详情、Windows TCP/UDP 本机采集、进程
 
 2026-11-16按默认 Electron 链校准。这里展示操作系统快照、已有请求观察和配置目标，不提供抓包、全量请求审计或代理路径证明；旧实测按原日期解释。
 
-1. 先区分系统表缺项、进程归属、网址关联和界面显示，按问题读取[实现边界与验证](references/connections.md)。默认入口为`renderer.js → network.snapshot → desktop_backend.py → NetworkMonitor`；旧`network_ui.py`只用于显式 Tk 兼容入口。
+1. 先区分系统表缺项、进程归属、网址关联和界面显示，按问题读取[实现边界与验证](references/connections.md)。默认入口为`renderer.js → network.snapshot → desktop_backend.py → NetworkMonitor`。
 2. `network_system`只读本机表，`network_activity`观察已有请求，`network_attribution`保存脱敏证据，`network_monitor`管理实例归属和有界历史。Electron由主进程传`AUTODL_DESKTOP_PID`作为根身份；不得只跟踪后台 Python 或按同名进程扩大到其他实例。
 3. PID与创建时间共同核对。读表失败、进程身份不可读或未采到短连接只能表示未知，不写成零连接、真实握手时间或完整请求数。UDP只有绑定端点；TCP已连接不等于SSH已认证。
 4. PID及本地／对端地址和端口全匹配才标“已匹配”；只有对端或进程证据标候选。配置目标不代表已请求，443端口不能证明HTTPS或完整网址；198.18/15只能提示TUN/Fake-IP可能。

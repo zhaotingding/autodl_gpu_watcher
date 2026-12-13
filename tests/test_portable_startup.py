@@ -39,7 +39,7 @@ class PortableStartupTest(unittest.TestCase):
 
     def test_default_configuration_is_safe_and_complete(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = paths.prepare_application(Path(directory))
+            root = paths.prepare_application(Path(directory).resolve())
             config = load_config(paths.default_config_path(root))
             self.assertFalse(config.auto_start.enabled)
             self.assertTrue(config.auto_start.dry_run)
@@ -75,7 +75,7 @@ class CondaEnvironmentTest(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory(prefix="autodl conda check ")
         self.addCleanup(self.folder.cleanup)
-        self.prefix = Path(self.folder.name) / "envs/project"
+        self.prefix = Path(self.folder.name).resolve() / "envs/project"
         (self.prefix / "conda-meta").mkdir(parents=True)
         self.python = self.prefix / "python.exe"
         self.python.touch()

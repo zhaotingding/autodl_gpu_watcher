@@ -122,6 +122,40 @@ class AIBackendTest(unittest.TestCase):
         with self.assertRaises(AnalysisError):
             settings({**CONFIG,'base_url':'https://user:pass@example.com/v1'})
 
+    def test_authorization_schemes_redacted_in_preview_and_both_request_formats(self):
+        metrics = "loss=0.25 lr=0.001 acc=0.91"
+        source = "\n".join([SOURCE, "Authorization: Basic Zml4dHVyZTpwYXNz",
+                            '{"Authorization": "tOkEn fixture-token"}',
+                            "authorization=BEARER fixture-bearer", metrics])
+        nested = json.dumps({"error": json.dumps({"Authorization": "Basic escaped-fixture", "password": "mock-private"})})
+        source += "\n" + nested
+        preview = excerpt(source)
+        self.assertEqual(preview.count("[已隐藏]"), 5)
+        self.assertNotIn("escaped-fixture", preview)
+        self.assertNotIn("mock-private", preview)
+        self.assertEqual(json.loads(json.loads(preview.splitlines()[-1])["error"])["password"], "[已隐藏]")
+        for secret in ("Zml4dHVyZTpwYXNz", "fixture-token", "fixture-bearer"):
+            self.assertNotIn(secret, preview)
+        self.assertIn(metrics, preview)
+        for protocol, field in (("responses", "input"), ("chat", "messages")):
+            with self.subTest(protocol=protocol), \
+                    patch("autodl_watcher.training_ai.ai_credentials.read", return_value="test-secret-value"), \
+                    patch("autodl_watcher.training_ai.requests.Session") as factory:
+                post = factory.return_value.__enter__.return_value.post
+                post.return_value.__enter__.return_value.status_code = 200
+                post.return_value.__enter__.return_value.iter_lines.return_value = (
+                    [completed()] if protocol == "responses" else
+                    [sse({"choices": [{"delta": {"content": json.dumps(RESULT)}, "finish_reason": "stop"}]}), b"data: [DONE]"])
+                analyze({**CONFIG, "protocol": protocol}, source)
+                self.assertEqual(post.call_args.kwargs["json"][field][1]["content"], preview)
+                post.assert_called_once()
+
+    def test_adjacent_credentials_inside_json_preserve_following_metrics(self):
+        message = "Authorization: Basic\tfirst-value\r\nAuthorization: Token second-value\nloss=0.25 lr=0.01"
+        encoded = json.dumps({"message": json.dumps({"error": message})})
+        restored = json.loads(json.loads(excerpt(encoded))["message"])["error"]
+        self.assertEqual(restored, "Authorization: [已隐藏]\r\nAuthorization: [已隐藏]\nloss=0.25 lr=0.01")
+
     def test_long_log_preserves_earlier_training_examples_in_request(self):
         source = SOURCE + '\n' + 'cache records without training metrics\n' * 1000
         with patch('autodl_watcher.training_ai.ai_credentials.read', return_value='test-secret-value'), \

@@ -13,13 +13,19 @@
 conda run -n auto-gpu --no-capture-output python -s -m unittest discover -s tests -q
 # 单个测试文件；用 -k 指定方法名或名称子串运行单个测试
 conda run -n auto-gpu --no-capture-output python -s -m unittest discover -s tests -p test_evaluator.py -k test_no_alert_when_platform_has_no_slot -v
+# 桌面、安装与更新回归
+npm.cmd test --prefix desktop
+./tests/test_installer_relocation.ps1
+./tests/test_installer_uninstall.ps1
+conda run -n auto-gpu --no-capture-output node tests/electron_smoke.cjs
+conda run -n auto-gpu --no-capture-output node tests/electron_smoke.cjs --source-entry
 # 构建 wheel
 conda run -n auto-gpu --no-capture-output python -s -m pip wheel --no-deps . -w dist
 # 可选 Windows 轻量启动器，仅生成暂存产物；需要项目 build extra
 conda run -n auto-gpu --no-capture-output python -s tools\build_exe.py --stage-only
 ```
 
-依赖及 build extra 统一声明在 `pyproject.toml`。CI 在 Windows 上以 Python 3.10、3.11 和 3.12 运行离线测试及 wheel 检查。源码轻量启动器使用项目 Conda 环境；安装版主程序和后台使用随包运行时及业务依赖。
+依赖及 build extra 统一声明在 `pyproject.toml`。CI 在 Windows 上以 Python 3.10、3.11 和 3.12 运行离线测试及 wheel 检查，同时用 Node 22 验证桌面、PowerShell 迁移与卸载、签名清单、Electron 及源码入口。源码轻量启动器使用项目 Conda 环境；安装版主程序和后台使用随包运行时及业务依赖。
 
 ## 架构和数据流
 

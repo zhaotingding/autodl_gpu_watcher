@@ -14,7 +14,7 @@ class CondaLauncherTest(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory(prefix="autodl conda launcher ")
         self.addCleanup(self.folder.cleanup)
-        self.root = Path(self.folder.name) / "checkout"
+        self.root = Path(self.folder.name).resolve() / "checkout"
         (self.root / "tools").mkdir(parents=True)
         (self.root / "src/autodl_watcher").mkdir(parents=True)
         (self.root / "tools/gui_entry.py").touch()
@@ -108,6 +108,7 @@ class CondaLauncherTest(unittest.TestCase):
         folders = set()
         def activate(command, *, env, **kwargs):
             folder = Path(env["TEMP"])
+            self.assertEqual(env["TMP"], env["TEMP"])
             self.assertTrue(folder.is_dir())
             self.assertNotEqual(folder, self.root)
             folders.add(folder)
@@ -135,6 +136,7 @@ class CondaLauncherTest(unittest.TestCase):
         args = [str(source), "--launch-checked", "--debug"]
         report = {"environment": "auto-gpu", "python": sys.executable}
         with patch.dict(os.environ, AUTODL_LAUNCHER_TEMP=str(self.root), TEMP="activation-only",
+                        AUTODL_LAUNCHER_TMP="original-tmp", TMP="activation-only",
                         AUTODL_CONDA_ENV="auto-gpu", AUTODL_APP_ROOT=str(self.root)), \
                 patch.object(sys, "argv", args), patch("autodl_watcher.launcher.check_environment", return_value=report), \
                 patch("subprocess.Popen") as spawn, redirect_stdout(io.StringIO()) as output:
@@ -146,10 +148,22 @@ class CondaLauncherTest(unittest.TestCase):
         self.assertEqual(env["AUTODL_PREFLIGHT_PYTHON"], sys.executable)
         self.assertEqual(env["TEMP"], str(self.root))
         self.assertNotIn("AUTODL_LAUNCHER_TEMP", env)
+        self.assertNotIn("AUTODL_LAUNCHER_TMP", env)
+        self.assertEqual(env["TMP"], "original-tmp")
         self.assertEqual(env["AUTODL_APP_ROOT"], str(self.root))
         self.assertEqual(spawn.call_args.kwargs["cwd"], source.parents[1])
         self.assertEqual(spawn.call_args.kwargs["stdin"], subprocess.DEVNULL)
         spawn.return_value.wait.assert_not_called()  # 启动器交接后退出，不再常驻一个调度循环。
+
+    def test_legacy_switch_reports_retirement_before_background_handoff(self):
+        source = Path(__file__).resolve().parents[1] / "tools/gui_entry.py"
+        entry = runpy.run_path(str(source))["main"]
+        with patch.object(sys, "argv", [str(source), "--launch-checked", "--legacy-tk"]), \
+                patch("autodl_watcher.launcher.check_environment") as check, patch("subprocess.Popen") as spawn:
+            with self.assertRaisesRegex(SystemExit, "旧 Tk 界面已退役"):
+                entry()
+            check.assert_not_called()
+            spawn.assert_not_called()
 
     def test_failed_environment_check_cannot_handoff_to_another_interpreter(self):
         source = Path(__file__).resolve().parents[1] / "tools/gui_entry.py"

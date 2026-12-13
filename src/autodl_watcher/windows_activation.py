@@ -71,11 +71,15 @@ def _image(pid):
 def _chromium_owner(profile):
     # 兼容从 Electron 直接启动或更新前已打开的实例。消息窗口标题是该实例的 userData 全路径。
     _, user, _ = _api()
-    handle = user.FindWindowExW(w.HWND(-3), None, "Chrome_MessageWindow", str(profile))
-    pid = w.DWORD()
-    if handle:
-        user.GetWindowThreadProcessId(handle, ctypes.byref(pid))
-    return pid.value
+    # Electron 的 path.resolve 保留目录联接名，Python 的 resolve 会解析到物理目录。
+    for candidate in dict.fromkeys((profile, profile.resolve())):
+        handle = user.FindWindowExW(w.HWND(-3), None, "Chrome_MessageWindow", str(candidate))
+        if handle:
+            pid = w.DWORD()
+            user.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+            if pid.value:
+                return pid.value
+    return 0
 
 
 def _verified_owner(profile, executable):
@@ -141,7 +145,7 @@ def _show_main_window(pid):
 
 def activate_running(checkout, data_root):
     executable = (Path(checkout) / "desktop/node_modules/electron/dist/autodl-watcher-desktop.exe").resolve()
-    profile = (Path(data_root) / ".ui/electron").resolve()
+    profile = Path(os.path.abspath(data_root)) / ".ui/electron"
     pid = _verified_owner(profile, executable)
     return pid and _show_main_window(pid)
 
@@ -171,7 +175,7 @@ def _mutex(name):
 
 def launch_or_activate(command, *, cwd, env, stdout, stderr):
     executable = Path(command[0]).resolve()
-    profile = (Path(env["AUTODL_APP_ROOT"]) / ".ui" / "electron").resolve()
+    profile = Path(os.path.abspath(env["AUTODL_APP_ROOT"])) / ".ui/electron"
     name = _instance_name(profile)
     kernel, _, _ = _api()
     deadline = time.monotonic() + 120

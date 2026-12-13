@@ -73,6 +73,22 @@ class WindowsActivationTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "未取得.*锁"):
                     activation.launch_or_activate([sys.executable, "-c", "raise SystemExit(73)"], **options)
 
+    def test_junction_lookup_tries_the_absolute_title_and_the_resolved_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            alias = base / "junction" / ".ui/electron"
+            real = base / "physical" / ".ui/electron"
+            user = Mock()
+            user.GetWindowThreadProcessId.side_effect = lambda hwnd, pid: setattr(pid._obj, "value", 17)
+            with patch.object(activation, "_api", return_value=(None, user, None)), \
+                    patch.object(Path, "resolve", return_value=real):
+                for title in (alias, real):
+                    user.FindWindowExW.side_effect = lambda parent, child, cls, name: 8 if name == str(title) else 0
+                    self.assertEqual(activation._chromium_owner(alias), 17)
+                user.FindWindowExW.side_effect = None
+                user.FindWindowExW.return_value = 0
+                self.assertEqual(activation._chromium_owner(alias), 0)
+
     def test_foreground_denial_flashes_only_a_still_owned_visible_window(self):
         pid, hwnd = 100, 300
         user = Mock()
